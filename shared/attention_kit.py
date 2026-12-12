@@ -24,14 +24,16 @@ projecting q/k/v and calling pay_attention.
 """
 import contextlib
 import dataclasses
+import inspect
 import time
 from collections import namedtuple
 
 import torch
 from tqdm import tqdm
-from mmgp import allocator, cuda_graphs, offload, runtime
+from mmgp import allocator, auto_preload, cuda_graphs, offload, runtime
 
-from shared.attention import pay_attention, sage_staged, sage_attention_mask, launch_waves, fp4_geometry, dense_staged, kv_first_staged, owned_query_staged
+from shared import sparge_core
+from shared.attention import get_default_attention_mode, pay_attention, sage_staged, sage_attention_mask, launch_waves, fp4_geometry, dense_staged, kv_first_staged, owned_query_staged, prefix_staged, cudnn_pays
 from shared.kernels import dispatch, ops
 from shared.llm_engines.lmgp.layers import kv_formats
 
@@ -41,7 +43,7 @@ except ImportError:  # Triton not installed: the PyTorch paths
     _kv_triton = None
 
 CHUNKER_CONFIG_KEY = "inputs_chunker"  # Smart Inputs Chunker (Performance tab): "off", "auto", "on", "extreme"
-CHUNKER_CHOICES = [("Off", "off"), ("Auto: only when the allocated VRAM would run short (Extreme if it must)", "auto"), ("Standard: always, at the best speed for the VRAM saved", "on"),
+CHUNKER_CHOICES = [("Off", "off"), ("Auto: only when the VRAM would run short with the model's weights streamed from RAM (Extreme if it must)", "auto"), ("Standard: always, at the best speed for the VRAM saved", "on"),
                    ("Extreme: the lowest VRAM, a few heads at a time (slower)", "extreme")]
 CHUNKER_DEFAULT = "auto"
 _TARGET_GROUPS = (1, 4, 8, 16)
@@ -118,28 +120,44 @@ AUTO_MARGIN = (512 << 20, 0.10)  # Auto leaves at least this much of the card fr
 _needed = {}  # Auto: kind of call -> whether it is chunked (decided at its first call, kept: a CUDA graph records that decision)
 
 
-def _auto_room(device):
+def _auto_room(device, owner=None):
     """Auto: the bytes new allocations may take: the card (the GPU's VRAM, or the --max-vram card) less AUTO_MARGIN and the VRAM allocated
     now (weights included), and with the MMGP VRAM allocator never more than what it may still take (its room: the VRAM other programs
     leave, the --max-vram limit) less AUTO_MARGIN's bytes. Its reserved VRAM not allocated does not count: chunks of earlier phases (the
-    text encoders, the VAE) that a large allocation cannot use (H3 1080p, 0.85 GiB of them: the 1.47 GiB of out_proj's kept input failed)."""
+    text encoders, the VAE) that a large allocation cannot use (H3 1080p, 0.85 GiB of them: the 1.47 GiB of out_proj's kept input failed).
+    The weights that leave VRAM for an allocation count as free, so that the room is that of the model with its blocks streamed (mmgp
+    runtime.pass_weight_bytes; owner: a module of the model, by default the one running): the blocks its preload keeps there, less the
+    slots of the streamed ones still to allocate, and the VRAM of the models parked or kept loaded that do not run. Whatever was loaded
+    when a call is first met, an input is chunked only once keeping blocks in VRAM no longer competes with it: inputs that large make each
+    block run long enough to hide its transfer."""
     card, allocated = torch.cuda.get_device_properties(device).total_memory, torch.cuda.memory_allocated(device)
-    room = card - max(AUTO_MARGIN[0], AUTO_MARGIN[1] * card) - allocated
+    given = runtime.reclaimable_vram() - runtime.pass_weight_bytes(owner)
+    room = card - max(AUTO_MARGIN[0], AUTO_MARGIN[1] * card) - allocated + given
     if allocator.active == "vmm":
-        room = min(room, allocator.room(device) - AUTO_MARGIN[0])
+        room = min(room, allocator.room(device) + given - AUTO_MARGIN[0])
     return room
 
 
 def chunking_needed(device, extra_bytes, kind):
     """Whether a call chunks its inputs (splits its heads, cuts its rows): always with "on", never with "off". With "auto", only where
-    the whole input would not fit: extra_bytes, what the unchunked path adds, above _auto_room. Decided once per kind of call (shape,
-    tokens), at its first call."""
+    the whole input would not fit even with the blocks of the model streamed: extra_bytes, what the unchunked path adds, above
+    _auto_room (the blocks kept in VRAM give way first). Decided once per kind of call (shape, tokens), at its first call."""
     if chunker != "auto":
         return chunker in ("on", "extreme")
     needed = _needed.get(kind)
     if needed is None:
         needed = _needed[kind] = device.type == "cuda" and extra_bytes > _auto_room(device)
     return needed
+
+
+def chunker_budget(device, budget, kind, extra_bytes=None):
+    """The working budget of a call that cuts its work by bytes (keys and values gathered per batch, rows per pass) under the Smart
+    Inputs Chunker: budget with Off, and with Auto where the call fits (extra_bytes above _auto_room: 1.5 x budget by default, the
+    gathered tensors and a staged core's copies of them); a half with On, a quarter with Extreme and where Auto finds it does not fit.
+    Decided once per kind of call, as chunking_needed."""
+    if not chunking_needed(device, 3 * budget // 2 if extra_bytes is None else extra_bytes, kind):
+        return budget
+    return budget // (2 if chunker == "on" else 4)
 
 
 _extreme_levels = {}  # Auto: (shapes, LoRA ranks) -> the extreme level plan_extreme chose (0: none), at the first pass of these shapes
@@ -151,8 +169,7 @@ def plan_extreme(owner, device, dtype, rows, hidden, heads, kv_heads, head_dim, 
     in the extreme mode where the chunked attention ("on") would not fit, for the blocks run inside this context: groups of 2 key / value
     heads where they fit, else of 1 (the lowest VRAM). Decided at the first extreme_low_vram() inside it (the graph gate at the first
     graphed block call, or the model's block), once MMGP has loaded that block's weights: their format says what the attention keeps.
-    The estimates follow the shapes: the VRAM allocated then and what a pass over the blocks adds for its weights (mmgp
-    runtime.pass_weight_bytes: streamed blocks' slots, less the preloaded blocks the VRAM pressure releases), plus the attention's peak
+    The estimates follow the shapes: the room of the model with its blocks streamed (_auto_room), and the attention's peak
     of each mode: chunked, its normalized input whole (rows x hidden, 16-bit), prepared in place, beside out_proj's kept input (INT8
     where its format keeps it so: column_input) and the q / k / v of its largest group (MOST_GROUPS groups); extreme, out_proj's kept
     input, a group's q / k / v, half a range of rows (EXTREME_RANGE_BYTES), the LoRA products of every row (q / k / v, and out_proj's
@@ -194,7 +211,7 @@ def extreme_low_vram():
     key = (rows, hidden, heads, kv_heads, head_dim, rank_qkv, rank_out, dtype)
     level = _extreme_levels.get(key)
     if level is None:
-        budget = _auto_room(device) - runtime.pass_weight_bytes(owner)
+        budget = _auto_room(device, owner)
         inner = rows * heads * head_dim  # out_proj's input: kept in INT8 by its weight format where it can (column_input), else in 16 bits
         kept = inner + inner // 128 * 4 if out_proj is not None and ops.column_input(out_proj, rows, dtype, device) is not None else inner * 2
         group = lambda h: rows * h * head_dim * 2 * (heads // kv_heads + 2)
@@ -578,6 +595,18 @@ def quantize_q8(x):
     scaled by max|x| / 127 (that of kv_formats.Q8)."""
     data = torch.empty(x.shape, dtype=torch.int8, device=x.device)
     scales = torch.empty((*x.shape[:-1], x.shape[-1] // GROUP), dtype=torch.float16, device=x.device)
+    _quantize_q8_torch(x, data, scales)
+    return data, scales
+
+
+def quantize_q8_into(x, data, scales):
+    """Store projected rows (batch, tokens, heads, channels) directly in a strided cache or a slice of heads."""
+    if x.numel() and x.ndim == 4 and all(t.stride(-1) == 1 for t in (x, data, scales)) and _kernels_eligible(x):
+        return _kv_triton.quantize_q8_into(x, data, scales)
+    _quantize_q8_torch(x, data, scales)
+
+
+def _quantize_q8_torch(x, data, scales):
     for start in range(0, x.shape[1], _Q8_ROWS):
         stop = start + _Q8_ROWS
         part = x[:, start:stop].float().unflatten(-1, (-1, GROUP))
@@ -585,7 +614,6 @@ def quantize_q8(x):
         data[:, start:stop] = torch.div(part, scale.unsqueeze(-1)).round_().clamp_(-127, 127).flatten(-2)  # part may be x itself (FP32)
         scales[:, start:stop] = scale
         del part, scale
-    return data, scales
 
 
 _q8 = quantize_q8
@@ -604,6 +632,36 @@ def quantize_q4(x):
         data[:, start:stop], scales[:, start:stop] = part, scale
         del part, scale
     return data, scales
+
+
+def masked_suffix_attention(q, k, v, suffix_k, suffix_v, suffix_valid, owned=False):
+    """Attention of q (tokens, heads, head_dim) over the keys / values k, v (rows, heads, head_dim) and those of a suffix, suffix_k / suffix_v
+    (padded conditioning, e.g. a caption in a buffer of a fixed size), of which only the rows where suffix_valid (bool, one per suffix row, on
+    the GPU) holds are attended. The shapes stay the same whatever the suffix's real length, so that CUDA graphs keep one graph. With
+    SageAttention 2: two staged passes sharing k's smoothing mean (k unmasked, with the kernels of the plain attention, the suffix with its
+    key mask), merged by their log-sum-exp; otherwise one masked attention. owned: the caller's keys may be changed (the smoothing's in place
+    subtraction); otherwise those the kernels would change are copied first."""
+    from shared import attention as attention_module
+    core, mode = attention_module.sage2_core, str(offload.shared_state.get("_attention", ""))
+    plain = masked = None
+    if core is not None and q.is_cuda and mode.startswith("sage") and attention_module.sageattn_attention_mask_support_reason(device=q.device) is None:
+        scale_v = offload.shared_state.get("_sage_v_scaling", False)
+        plain, masked = core.staged_settings(q.device, False, scale_v, q.shape[-1]), core.staged_settings(q.device, True, scale_v, q.shape[-1])
+    if plain is None or masked is None:
+        keep = torch.cat((torch.ones(k.shape[0], dtype=torch.bool, device=q.device), suffix_valid))[None, None]
+        return pay_attention([q[None], torch.cat((k, suffix_k))[None], torch.cat((v, suffix_v))[None]], attention_mask=keep)[0]
+    from shared.kernels.token_mean import token_mean
+    mean = token_mean(k[None], 1).float()[:, 0]  # (1, heads, head_dim): the mean the plain attention would subtract
+    plain, masked = {**plain, "k_mean": mean}, {**masked, "k_mean": mean}
+    keep = lambda key, settings: key if owned or settings["qk_quant_gran"] == "per_warp" else key.clone()  # (per_warp subtracts as it quantizes)
+    query = q[None].contiguous()
+    out = torch.empty_like(query)
+    packed = [core.staged_quantize_q(query, plain), core.staged_quantize_k([keep(k[None], plain)], plain), core.staged_quantize_v([v[None]], plain)]
+    out, lse = core.staged_attention(out, packed, plain, return_lse=True)
+    packed = [core.staged_quantize_q(query, masked), core.staged_quantize_k([keep(suffix_k[None], masked)], masked), core.staged_quantize_v([suffix_v[None]], masked)]
+    other, other_lse = core.staged_attention(torch.empty_like(query), packed, masked, suffix_valid.view(1, 1, 1, -1), return_lse=True)
+    _merge_lse_(out, lse, other, other_lse)
+    return out[0]
 
 
 def dequantize_q8_into(out, data, scales):
@@ -651,7 +709,8 @@ def _merge_lse_(out, lse, other, other_lse):
 def cache_prefix(kv_list, native=True, bits=8):
     """A cached prefix (KVPrefix) for joint_qkv_attention's kv_prefix, of keys and values (batch, tokens, kv_heads, head_dim) normalized
     and rotated, handed off in kv_list ([key, value], cleared; both are consumed). native: in the quantized layout of the staged
-    SageAttention core that will attend it where that core supports it (unmasked attentions without attention_fn: pass False for the
+    SageAttention core that will attend it (SageGP's Precise kernel where SageGP serves sage2: attention.prefix_staged, shared.sagegp_prefix)
+    where that core supports it (unmasked attentions without attention_fn: pass False for the
     others), attended in a pass of its own and merged by log-sum-exp, the error of attending the joined keys; otherwise q8, dequantized
     into the joined keys and values at each attention (a small error on 16-bit backends). About half of the 16-bit memory either way.
     bits=4 uses the LM engines' q4_0 format instead (18 bytes per 32 channels, versus 34 for q8); it is dequantized into the joined
@@ -660,7 +719,7 @@ def cache_prefix(kv_list, native=True, bits=8):
         raise ValueError("KV prefix precision must be 4 or 8 bits.")
     key, value = kv_list
     kv_list.clear()
-    staged = sage_staged(key.device, key.shape[-1]) if native and bits == 8 else None
+    staged = prefix_staged(sage_staged(key.device, key.shape[-1]), key.device, key.dtype, key.shape[-1], key.shape[0]) if native and bits == 8 else None
     if staged is not None and hasattr(staged[0], "prefix_supported") and staged[0].prefix_supported(staged[1], key.device, key.dtype):
         core = staged[0]
         settings = core.prefix_settings(staged[1], key.device, offload.shared_state.get("_sage_v_scaling", False))
@@ -791,6 +850,91 @@ class PrefixCache:
             self.ring.reset() if keep_ring else self.ring.release()
 
 
+_LOG2E = 1.4426950408889634
+_SINK_ROWS = 8192
+
+
+def _sink_scale_(out, lse, sink_lse):
+    """In place: out (batch, tokens, heads, head_dim) * sigmoid(lse - sink_lse), lse (batch, heads, tokens) the natural log-sum-exp of
+    each query's scores and sink_lse (heads,): the softmax whose denominator also holds the sinks' exp (a key with a zero value),
+    rounded once from FP32."""
+    for start in range(0, out.shape[1], _SINK_ROWS):
+        stop = start + _SINK_ROWS
+        weight = torch.sigmoid(lse[:, :, start:stop] - sink_lse.view(1, -1, 1)).transpose(1, 2).unsqueeze(-1)
+        out[:, start:stop] = (out[:, start:stop].float() * weight).to(out.dtype)
+    return out
+
+
+def _sink_lse_correction(query, k_mean, ratio, scale):
+    """The base-2 log-sum-exp term a staged core leaves out, (batch, heads, tokens): q . k_mean (the keys' smoothing mean) * scale."""
+    k_mean = k_mean.repeat_interleave(ratio, dim=1) if ratio != 1 else k_mean
+    out = torch.empty((query.shape[0], query.shape[2], query.shape[1]), dtype=torch.float32, device=query.device)
+    for start in range(0, query.shape[1], _SINK_ROWS):
+        out[:, :, start:start + _SINK_ROWS] = torch.einsum("bthd,bhd->bht", query[:, start:start + _SINK_ROWS].float(), k_mean) * (scale * _LOG2E)
+    return out
+
+
+def attention_with_lse(qkv_list):
+    """Unstaged attention of qkv_list ((batch, tokens, heads, head_dim), cleared) with each query's natural log-sum-exp (batch, heads,
+    tokens): cuDNN's fused attention where PyTorch accepts the call (2.4x faster than its memory-efficient kernel on an RTX 5090 at 59K
+    tokens, errors equal or lower; Windows builds have no flash SDPA), else the memory-efficient kernel; exact softmax on the CPU."""
+    q, k, v = (t.transpose(1, 2) for t in qkv_list)
+    qkv_list.clear()
+    scale = q.shape[-1] ** -0.5
+    if q.is_cuda and torch.backends.cuda.can_use_cudnn_attention(torch.backends.cuda.SDPAParams(q, k, v, None, 0.0, False, False)) and cudnn_pays(q):
+        out, lse = torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, v, None, True, 0.0, False, False, scale=scale)[:2]
+        return out.transpose(1, 2), lse.view(q.shape[:3])  # (batch, heads, tokens, 1)
+    if q.is_cuda:
+        out, lse = torch.ops.aten._scaled_dot_product_efficient_attention(q, k, v, None, True, 0.0, False, scale=scale)[:2]
+        return out.transpose(1, 2), lse[..., :q.shape[2]]  # its log-sum-exp rows are padded to a multiple of 32
+    scores = (q.float() @ k.float().transpose(-1, -2)) * scale
+    return (torch.softmax(scores, dim=-1) @ v.float()).to(q.dtype).transpose(1, 2), torch.logsumexp(scores, dim=-1)
+
+
+def attend_all_keys(q, k, v, chunks=16):
+    """Attention of a few queries q [m, heads, d] over every key k / v [n, heads, d] (16-bit, read in place; grouped query attention
+    folded beforehand: heads = key heads): PyTorch's memory-efficient kernel on contiguous chunks of keys taken as its batch (parallel
+    over the keys, where one call over few queries would run on few programs), the chunks merged exactly by their log-sum-exps in FP32.
+    No quantized copy of the keys (a staged SageAttention call over 514k keys made 1.5 GB of them)."""
+    n, size = k.shape[0], -(-k.shape[0] // chunks)
+    whole = n // size
+    parts = [(k[:whole * size].view(whole, size, *k.shape[1:]), v[:whole * size].view(whole, size, *v.shape[1:]))]
+    if whole * size < n:
+        parts.append((k[whole * size:].unsqueeze(0), v[whole * size:].unsqueeze(0)))
+    outs, lses = [], []
+    for keys, values in parts:
+        out, lse = attention_with_lse([q.unsqueeze(0).expand(keys.shape[0], *q.shape), keys, values])
+        outs.append(out.float())  # (chunks, m, heads, d)
+        lses.append(lse)  # (chunks, heads, m)
+    out, lse = torch.cat(outs), torch.cat(lses).transpose(1, 2).unsqueeze(-1)  # lse (chunks, m, heads, 1)
+    weights = (lse - lse.amax(0, keepdim=True)).exp_()
+    return (out.mul_(weights).sum(0) / weights.sum(0)).to(q.dtype)
+
+
+class RunningAttention:
+    """Attention of a few queries q [m, heads, d] over keys given by parts (add(k, v), [n, heads, d] each, as a caller makes them: a
+    sliding window of keys passing over every key once), merged exactly by their log-sum-exps in FP32; result() once every key is in."""
+
+    def __init__(self, q):
+        self.q, self.out, self.lse = q, None, None
+
+    def add(self, k, v):
+        out, lse = attention_with_lse([self.q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0)])
+        out, lse = out[0].float(), lse[0].transpose(0, 1)  # (m, heads, d), (m, heads)
+        if self.out is None:
+            self.out, self.lse = out, lse
+            return
+        top = torch.maximum(self.lse, lse)
+        mine, theirs = (self.lse - top).exp_(), (lse - top).exp_()
+        total = mine + theirs
+        self.out.mul_((mine / total).unsqueeze(-1)).add_(out.mul_((theirs / total).unsqueeze(-1)))
+        self.lse.copy_(top.add_(total.log_()))  # in place: a CUDA graph loop's body reads the state it updates (cuda_graphs.loop)
+
+    def result(self, dtype):
+        out, self.out, self.lse, self.q = self.out, None, None, None
+        return out.to(dtype)
+
+
 def _attend_with_prefix(core, settings, out, quantized, prefix, heads):
     """The staged attention of the quantized [q, k, v] written into out, merged with the queries' attention over the heads of a native
     cached prefix (two passes sharing the prefix's key mean)."""
@@ -809,6 +953,23 @@ def _attend_with_prefix(core, settings, out, quantized, prefix, heads):
     del k, v
     out, lse = core.staged_attention(out, quantized, settings, return_lse=True)
     return _merge_lse_(out, lse, prefix_out, prefix_lse)
+
+
+def compact_prompt_padding(tokens, mask):
+    """Pack real conditioning rows in their original order, once before denoising.
+    The caller has already applied positional encoding, or supplies positions for the packed rows.
+    Return a key mask only when a rectangular batch still needs padding."""
+    if mask is None:
+        return tokens, None
+    lengths = mask.sum(1).tolist()
+    width = max(lengths)
+    if width == 0:
+        return tokens, mask
+    if min(lengths) == mask.size(1):
+        return tokens, None
+    indices = mask.to(torch.int32).argsort(dim=1, descending=True, stable=True)[:, :width]
+    batch = torch.arange(tokens.size(0), device=tokens.device)[:, None]
+    return tokens[batch, indices], None if min(lengths) == width else mask[batch, indices]
 
 
 def _head_slice(mask, dim, heads):
@@ -1022,6 +1183,8 @@ class _ProbeProjection:
 def _head_bytes(cross, batch, lengths, tokens, heads, kv_heads, head_dim, dtype, staged):
     """What one more key / value head in a group holds: its q (16 bits, then INT8 too), k and v (INT8) with a staged core, all three
     in 16 bits without; a cross attention's q over the query tokens, k and v over the keys' (a long video as keys of short audio queries)."""
+    if not cross and staged is not None and hasattr(staged[0], "head_bytes"):
+        return staged[0].head_bytes(staged[1], batch, tokens, head_dim, dtype, heads // kv_heads)
     if cross:
         return batch * head_dim * ((heads // kv_heads) * lengths[0] * (dtype.itemsize + 1 if staged is not None else dtype.itemsize)
                                    + lengths[1] * (2 if staged is not None else 2 * dtype.itemsize))
@@ -1099,7 +1262,7 @@ def _by_items(streams, args, kwargs, by_items):
             options["segments"] = [(max(start, first) - first, min(stop, last) - first, row) for start, stop, row in segments if stop > first and start < last]
         for name in ("attention_mask", "head_gate"):
             value = kwargs.get(name)
-            if torch.is_tensor(value) and value.shape[0] > 1:
+            if torch.is_tensor(value) and (name == "head_gate" or value.ndim >= 3) and value.shape[0] > 1:
                 options[name] = value[item:item + 1]
         prefix = kwargs.get("kv_prefix")
         if prefix is not None and not isinstance(prefix, KVPrefix) and prefix[0].shape[0] > 1:
@@ -1121,7 +1284,8 @@ def joint_qkv_attention(streams, *args, by_items=None, **kwargs):
     ranges of rows and out_proj with a residual, the items attended one after another (_by_items)."""
     if (by_items is not None and BY_ITEMS and EXTREME_LOW_VRAM and kwargs.get("out_proj") is not None and kwargs.get("residual") is not None
             and streams[0][0][0].dim() > 2 and streams[0][0][0].shape[0] > 1 and any(isinstance(x_list[0], offload.RowSource) for x_list, _ in streams)
-            and not isinstance(kwargs.get("kv_prefix"), KVPrefix) and kwargs.get("kv_window") is None and not callable(kwargs.get("attention_mask"))):
+            and not isinstance(kwargs.get("kv_prefix"), KVPrefix) and not callable(kwargs.get("kv_prefix"))
+            and kwargs.get("kv_window") is None and not callable(kwargs.get("attention_mask"))):
         return _by_items(streams, args, kwargs, by_items)
     # no reference to the inputs here: the call hands them off
     room = _room_begin(streams[0][0][0].device, (sum(x_list[0].shape[-2] for x_list, _ in streams), args[0] if args else kwargs["heads"], args[1] if len(args) > 1 else kwargs["head_dim"]))
@@ -1139,7 +1303,7 @@ def joint_qkv_attention(streams, *args, by_items=None, **kwargs):
 def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, norm_spans_heads=False, split_heads=True, kv_prefix=None,
                         attention_mask=None, force_attention=None, attention_fn=None, norm_stats=None, _cross=False, norm_v=None, softmax_scale=None,
                         head_split_level=None, fused_quant=None, kv_window=None, out_proj=None, residual=None, gate=None, segments=None, norm_rows=False, head_gate=None,
-                        add_after=False, _room=None, sample_query=None, out_stream=None):
+                        add_after=False, _room=None, sample_query=None, out_stream=None, sol3_prefix_tokens=0, sol3_suffix_tokens=0, sol_tau=None, sol_blocks=None, sinks=None, lora_rows=None):
     """Attention of the q/k/v projections of several streams joined along the tokens in their order: streams is a list of
     (x_list, (q_proj, k_proj, v_proj)), each x handed off in its list, of shape (batch, tokens, features) or (tokens, features), or
     an mmgp offload.RowSource of shape (batch, tokens, features): an input only its projections read, prepared by ranges of tokens
@@ -1155,7 +1319,9 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
     kv_prefix: (key, value) of shape (batch, prefix tokens, kv_heads, head_dim), already normalized and rotated, put before the
     projected keys and values; or a cached prefix (cache_prefix, q8_prefix: KVPrefix), q8 / q4_0 dequantized into the joined keys and values,
     native attended in a pass of its own (a native prefix needs the staged core it was made for: no mask, no attention_fn), a prefix
-    of one batch item serving all. attention_mask: pay_attention's mask, or on a staged core a callable mask(query, key, group) building
+    of one batch item serving all. A callable prefix(which, current, head_range) assembles a custom history with the
+    current normalized key (which=1) or value (which=2), independently in either order. Its result is disposable.
+    attention_mask: pay_attention's mask, or a callable mask(query, key, group) building
     the group's mask from its normalized and rotated query and key (the key with its prefix): called with the key alone first (it
     keeps what it needs, the key is then quantized and released), then with the query alone, returning the mask.
     kv_heads < heads: grouped query attention.
@@ -1191,13 +1357,24 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
     add_after (with residual): the projection's output rounded to its dtype, then added to residual scaled by gate, as projecting the
     returned attention and adding it would (two roundings instead of the projection's residual epilogue), by ADD_AFTER_ROWS rows at a
     time: neither the whole output nor the per-segment paths of the layer (segments of a few thousand rows: frames).
+    sinks: one learned sink logit per head ((heads,) or (sinks, heads), several summed by log-sum-exp): each head's softmax denominator
+    also holds exp(sink), keys with a zero value (GPT-OSS, MAGI-2): the output is scaled by sigmoid(lse - sink), before head_gate. Staged
+    cores get the keys' smoothing mean from here and its term is added back to their log-sum-exp; the other backends run PyTorch's
+    memory-efficient kernel for its log-sum-exp. Not with attention_fn, a cached or windowed prefix, a callable mask or a cross attention.
     out_stream (with out_proj and residual): out_proj, residual, gate and segments apply to that stream's tokens only (residual and
     segments over its batch * tokens rows); the call returns the other streams' attention (batch, their tokens, heads, head_dim), in
     their order (MMDiT blocks: the image stream projected into its residual here, the text returned for its own projection).
-    With EXTREME_LOW_VRAM one stream (of norms per head when there are several) may be a RowSource made again by every head group."""
+    With EXTREME_LOW_VRAM one stream (of norms per head when there are several) may be a RowSource made again by every head group.
+    lora_rows: the tokens that one of the model's own LoRAs applies to (an mmgp offload.InternalLoraRows over the rows of the single
+    stream, one batch item): its low-rank products are made for these rows of q, k, v and out_proj only, the other rows run without it."""
     global _unsplit_notice
-    if softmax_scale is not None and (force_attention != "sdpa" or attention_fn is not None):
-        raise ValueError("An explicit softmax_scale requires force_attention='sdpa' and no attention_fn")
+    if sinks is not None and (attention_fn is not None or kv_prefix is not None or kv_window is not None or callable(attention_mask) or _cross):
+        raise ValueError("Attention sinks are not supported with attention_fn, a kv_prefix / kv_window, a callable mask or a cross attention")
+    sink_lse = None if sinks is None else torch.logsumexp(sinks.float().view(-1, heads), dim=0)
+    mode = force_attention or offload.shared_state.get("_attention")
+    token_mask = attention_mask is not None and mode not in sparge_core.MODES.values()
+    if softmax_scale is not None and (attention_fn is not None or not token_mask and force_attention != "sdpa"):
+        raise ValueError("An explicit softmax_scale requires a token mask or force_attention='sdpa', and no attention_fn")
     inputs, projections = [], []
     for x_list, stream_projections in streams:
         x = x_list[0]
@@ -1209,8 +1386,20 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
     extra = not _cross and len(projections[0]) > 3
     batch, lengths, dtype, device = inputs[0].shape[0], [x.shape[1] for x in inputs], inputs[0].dtype, inputs[0].device
     tokens = lengths[0] if _cross else sum(lengths)
+    if lora_rows is not None and (len(inputs) != 1 or batch != 1 or _cross or add_after or out_stream is not None):
+        raise ValueError("lora_rows needs a single stream of one batch item, without add_after or out_stream")
     kv_heads = kv_heads or heads
-    staged = None if attention_fn is not None else sage_staged(inputs[0].device, head_dim, force_attention, attention_mask is not None)
+    if attention_mask is None and (force_attention or offload.shared_state.get("_attention")) in ("sol3", "sol") and (
+            _cross or kv_prefix is not None or kv_window is not None or (mode == "sol" and kv_heads != heads) or
+            (len(inputs) > 1 and not (sol3_prefix_tokens or sol3_suffix_tokens))):
+        force_attention = get_default_attention_mode()
+    if token_mask and torch.is_tensor(attention_mask) and attention_mask.dtype != torch.bool and not attention_mask.is_floating_point():
+        raise TypeError("Token attention masks must be boolean or floating point.")
+    # Projections can introduce gradients even when the model input requires none.
+    # The direct dispatcher checks the projected tensors before selecting an inference kernel.
+    staged = None if attention_fn is not None or token_mask and (torch.is_grad_enabled() or softmax_scale is not None) else sage_staged(
+        device, head_dim, force_attention, attention_mask is not None, dtype=dtype, tokens=tokens, batch=batch,
+        sol3_prefix_tokens=sol3_prefix_tokens, sol3_suffix_tokens=sol3_suffix_tokens, sol_tau=sol_tau, sol_blocks=sol_blocks)
     split_tokens = batch * (max(lengths) if _cross else tokens)
     if out_stream is not None and (out_proj is None or residual is None or _cross):
         raise ValueError("out_stream needs out_proj and residual, and joined streams")
@@ -1235,13 +1424,13 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
         direct_bytes += batch * tokens * heads * head_dim * dtype.itemsize
         if chunker != "auto" or not chunking_needed(device, direct_bytes, ("nvfp4", heads, batch, tuple(lengths), dtype, _cross)):
             staged = None
-    if callable(attention_mask) and staged is None:
-        raise ValueError("A per-group attention mask (a callable) needs a staged attention core")
     cached = isinstance(kv_prefix, KVPrefix)
     native = cached and kv_prefix.k_mean is not None
-    if kv_window is not None and cached:
+    if native:  # the core the prefix was made for (cache_prefix)
+        staged = prefix_staged(staged, device, dtype, head_dim, kv_prefix.k.shape[0])
+    if kv_window is not None and (cached or callable(kv_prefix)):
         raise ValueError("kv_window takes its kept rows from a prefix of (key, value) tensors, not from a cached prefix")
-    prefix_rows = 0 if kv_prefix is None or cached else kv_prefix[0].shape[1]
+    prefix_rows = kv_prefix[0].shape[1] if kv_window is not None and kv_prefix is not None else 0
 
     def window(which, joined, head_range):
         """kv_window's rows of these heads from the joined keys (which 1) or values (2), the prefix copied into them already."""
@@ -1254,7 +1443,7 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
     linear_inputs = [None] * len(inputs)
     # EXTREME_LOW_VRAM: the input given by ranges of rows, made again by each group range by range (grouped_rows), never whole
     # (one stream of several: the others prepared whole as usual, norms over all heads only with a single stream)
-    ranged_source, lora_products = None, None
+    ranged_source, lora_products, ranged_lora = None, None, None
     ranged_index = next((index for index, x in enumerate(inputs) if isinstance(x, offload.RowSource)), None)
     if (EXTREME_LOW_VRAM and ROW_SOURCES and groups > 1 and not _cross and ranged_index is not None and (len(inputs) == 1 or not norm_spans_heads)
             and offload.linear_rows_supported(projections[ranged_index], inputs[ranged_index])):
@@ -1262,9 +1451,11 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
         range_rows = max(128, EXTREME_RANGE_BYTES // (ranged_source.shape[-1] * ranged_source.dtype.itemsize) // 128 * 128)
         if EXTREME_LORA_PRODUCTS:
             lora_products = offload.row_lora_products(ranged_source, tuple(module for module in projections[ranged_index] if module is not None), range_rows)
+        if lora_rows is not None:  # the model's own LoRA: its product for its rows alone, added to each group's projections once they are assembled
+            ranged_lora = offload.ranged_lora_products(ranged_source, tuple(module for module in projections[ranged_index] if module is not None), lora_rows, range_rows)
     else:
         ranged_index = None
-    out_columns = (ops.column_input(out_proj, batch * out_tokens, dtype, device, None if add_after else segments, None if add_after else residual)
+    out_columns = (ops.column_input(out_proj, batch * out_tokens, dtype, device, None if add_after else segments, None if add_after else residual, lora_rows)
                    if out_proj is not None and groups > 1 else None)  # add_after reads it by spans of rows (linear(first, last))
     # one stream projected by groups and read back by out_proj's kept input: its input is prepared in its own memory, which then
     # holds that kept input too (the bytes the preparation frees: out_proj's input is as large as INT8, where its width is the input's)
@@ -1280,7 +1471,7 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
             inputs[index] = inputs[index].materialize()
         if offload.linear_rows_supported(modules, inputs[index]):
             x_holder, inputs[index] = [inputs[index]], None
-            linear_inputs[index] = offload.prepare_linear_input(x_holder, modules, in_place)
+            linear_inputs[index] = offload.prepare_linear_input(x_holder, modules, in_place, lora_rows=lora_rows)
         elif isinstance(inputs[index], offload.RowSource):
             inputs[index] = inputs[index].materialize()
     if in_place and linear_inputs[0] is not None:
@@ -1298,7 +1489,7 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
     shape, token_keep = None, 0
     # The token cache joins NHD packed tensors and batch-major scales. Sage1 uses flattened varlen rows and offsets.
     batch_packed = staged is not None and "qk_quant_gran" in staged[1] and staged[1].get("padded_dim") is None
-    token_capable = (norm_rows and norm_spans_heads and batch_packed and attention_fn is None and kv_prefix is None
+    token_capable = (norm_rows and norm_spans_heads and batch_packed and attention_fn is None and kv_prefix is None and sinks is None
                      and kv_window is None and not callable(attention_mask) and not extra and not shared_kv and norm_v is None and (len(lengths) == 1 or _cross)
                      and TOKEN_QK_POLICY != "none" and all(prepared is not None and offload.linear_input_rows(prepared, 0, 1) is not None for prepared in linear_inputs))
     if groups > 1 and WAVE_SPLIT and attention_fn is None and not callable(attention_mask) and device.type == "cuda":  # the launch probe, asked only where the heads are split
@@ -1336,6 +1527,19 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
             if _room is not None:
                 _room[2][:] = [shape, tuple(sizes), head_bytes, batch * tokens * (heads // kv_heads) * head_dim * (1 if out_columns is not None else dtype.itemsize), *prepared_room]
             out_columns = out_columns if groups > 1 else None
+
+    sink_terms = []  # with sinks: the group's base-2 log-sum-exp correction and its heads' sink log-sum-exp
+
+    def attend(out, quantized, mask):
+        """The staged core's attention of quantized into out, scaled for the sinks when given."""
+        if not sink_terms:
+            return core.staged_attention(out, quantized, settings, mask)
+        out, lse = core.staged_attention(out, quantized, settings, mask, return_lse=True)
+        correction, heads_lse = sink_terms
+        sink_terms.clear()
+        lse.add_(correction).mul_(1 / _LOG2E)
+        del correction
+        return _sink_scale_(out, lse, heads_lse)
 
     def gate_(attention, head_range):
         """attention (batch, tokens, heads of head_range, head_dim) multiplied in place by head_gate's heads."""
@@ -1384,7 +1588,7 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
                         target.add_(source) if scale is None else target.addcmul_(source, scale.to(target.dtype))
                 part = None
             return residual
-        projected = ops.project(out_proj, [attention.flatten(2) if torch.is_tensor(attention) else attention], residual, gate, segments)
+        projected = ops.project(out_proj, [attention.flatten(2) if torch.is_tensor(attention) else attention], residual, gate, segments, lora_rows)
         return projected if residual is not None else projected.view(batch, out_tokens, -1)
     whole = {}
 
@@ -1402,6 +1606,8 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
             prepared = offload.prepare_rows(ranged_source, first, last, present, lora_products)
             for which, width in ((0, heads), (1, kv_heads)):
                 part = offload.linear_rows(modules[which], prepared, 0, width * head_dim)
+                if ranged_lora and modules[which] in ranged_lora:
+                    offload.add_ranged_lora_output(part.reshape(last - first, -1), ranged_lora[modules[which]], modules[which], 0, width * head_dim, first)
                 squares[which][first:last] = torch.linalg.vector_norm(part.reshape(last - first, -1), dim=-1, dtype=torch.float32).square_()
                 del part
             prepared = None
@@ -1438,6 +1644,9 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
                 with cuda_graphs.loop(full - 1, counter):
                     project(offload.prepare_rows_at(ranged_source, counter, step, step, present, group, lora_products),
                             lambda target, part: offload.store_rows_at(target, part, counter, step, step))
+        for which, head_range in wanted if ranged_lora else ():  # the model's own LoRA: its rows of the assembled projections
+            if modules[which] in ranged_lora:
+                offload.add_ranged_lora_output(outs[which, head_range.start, head_range.stop], ranged_lora[modules[which]], modules[which], head_range.start * head_dim, head_range.stop * head_dim)
         return outs
 
     def project_stream(index, which, head_range):
@@ -1454,6 +1663,8 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
             return ranged.pop(key).view(batch, lengths[index], -1, head_dim)
         if linear_input is not None:
             return offload.linear_rows(module, linear_input, head_range.start * head_dim, head_range.stop * head_dim).view(batch, lengths[index], -1, head_dim)
+        if lora_rows is not None and lora_rows.data(module) is not None:
+            raise NotImplementedError("lora_rows needs projections that mmgp computes by ranges of rows (offload.linear_rows_supported)")
         if groups == 1:
             return module(inputs[index]).view(batch, lengths[index], -1, head_dim)
         if (index, which) not in whole:
@@ -1486,6 +1697,8 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
     def with_prefix(tensor, which, head_range):
         if kv_prefix is None or native:  # a native prefix is attended in a pass of its own
             return tensor
+        if callable(kv_prefix):
+            return kv_prefix(which, tensor, head_range)
         if not cached:
             return torch.cat([kv_prefix[which - 1][:, :, head_range.start:head_range.stop], tensor], dim=1)
         data, scales = (kv_prefix.k, kv_prefix.k_scale) if which == 1 else (kv_prefix.v, kv_prefix.v_scale)
@@ -1501,7 +1714,7 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
     mean_squares, kept = None, []
     split_dense = None
     if (not _cross and kv_prefix is None and kv_window is None and attention_mask is None
-            and attention_fn is None and softmax_scale is None):
+            and attention_fn is None and softmax_scale is None and sinks is None):
         candidate = dense_staged(staged, device, dtype, batch, tokens, max(sizes) * ratio, max(sizes), head_dim, force_attention,
                                  recycle_query=groups == 1 or out_columns is not None or token_capable,
                                  split_keys=groups > 1 and token_capable)
@@ -1549,6 +1762,8 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
             mean_squares.append(squares.div_(total * head_dim).unsqueeze(-1))
         mean_squares = tuple(mean_squares)
 
+    if sinks is not None and staged is not None and not (hasattr(staged[0], "prefix_mean") and "return_lse" in inspect.signature(staged[0].staged_attention).parameters):
+        staged = None  # the sinks need the core's log-sum-exp and the keys' mean it subtracts
     if (staged is not None and not native and not callable(attention_mask) and (groups == 1 or all(i is not None for i in linear_inputs))
             and staged[1].get("qk_quant_gran") in (None, "per_block")):
         staged = owned_query_staged(staged)
@@ -1556,8 +1771,9 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
         core, settings = staged
         if native:  # the layout the prefix was kept in (cache_prefix)
             settings = core.prefix_settings(settings, kv_prefix.k.device, offload.shared_state.get("_sage_v_scaling", False))
-        if attention_mask is not None and not callable(attention_mask):  # in SageAttention's layout (batch, heads, q, k)
-            attention_mask = sage_attention_mask(attention_mask, dtype)
+        if attention_mask is not None and not callable(attention_mask):
+            # Sparge supplies a head-major block map. Dense cores take a token mask in SageAttention's layout.
+            attention_mask = getattr(core, "prepare_mask", sage_attention_mask)(attention_mask, dtype)
     if query_chunks:
         core, settings = staged
         all_heads = HeadGroup(range(heads), range(kv_heads), None)
@@ -1604,7 +1820,7 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
         release()
         return residual if residual is not None else result
     # a callable mask reads the normalized 16-bit q and k; a prefix joins the normalized 16-bit k (q alone is still fused), not a native one
-    fusing_q = staged is not None and fused_quant is not None and not callable(attention_mask)
+    fusing_q = staged is not None and fused_quant is not None and not callable(attention_mask) and sinks is None
     fusing_k = fusing_q and (kv_prefix is None or native) and kv_window is None
     output = None
     if _room is not None and _room[2] and not _room[3]:  # the call's own peak before its groups (inputs beside their prepared form, statistics), then each group's
@@ -1652,10 +1868,23 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
             if kv_window is not None:
                 window(1, qkv_list[1], group.kv)
                 window(2, qkv_list[2], group.kv)
-            if ratio != 1:  # pay_attention's backends do not all take fewer key/value heads
+            if callable(attention_mask):
+                attention_mask(None, qkv_list[1], group)
+                mask = attention_mask(qkv_list[0], None, group)
+                if mask is not None and token_mask:
+                    mask = mask.transpose(1, 2) if mask.ndim == 4 else mask  # callable token masks return kernel layout
+            else:
+                mask = _head_slice(attention_mask, 2, group.q)
+            if ratio != 1:  # preserve each unstaged backend's projection layout and arithmetic
                 qkv_list[1:] = [tensor.repeat_interleave(ratio, dim=2) for tensor in qkv_list[1:]]
-            if attention_fn is None:
-                attention = pay_attention(qkv_list, attention_mask=_head_slice(attention_mask, 2, group.q), force_attention=force_attention, recycle_q=True, softmax_scale=softmax_scale)
+            if sinks is not None:
+                if mask is not None:
+                    raise ValueError("Attention sinks with a token mask need a staged core")
+                attention, lse = attention_with_lse(qkv_list)
+                attention = _sink_scale_(attention, lse, sink_lse[group.q.start:group.q.stop])
+                del lse
+            elif attention_fn is None:
+                attention = pay_attention(qkv_list, attention_mask=mask, force_attention=force_attention, recycle_q=True, softmax_scale=softmax_scale, sol3_prefix_tokens=sol3_prefix_tokens, sol3_suffix_tokens=sol3_suffix_tokens, sol_tau=sol_tau, sol_blocks=sol_blocks)
             else:
                 attention = attention_fn(qkv_list, group) if extra_list is None else attention_fn(qkv_list, group, extra_list)
             gate_(attention, group.q)
@@ -1705,7 +1934,13 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
                     window(1, key, group.kv)
                 if callable(attention_mask):
                     attention_mask(None, key, group)
-                quantized[1] = core.staged_quantize_k([key], k_settings)
+                if sinks is not None:  # the mean the core subtracts from the keys, chosen here: its term is added back to the log-sum-exp
+                    sink_mean = core.prefix_mean(key)
+                    k_settings = {**k_settings, "k_mean": sink_mean}
+                if hasattr(core, "staged_quantize_k_with_v"):
+                    quantized[1] = core.staged_quantize_k_with_v([key], quantized[2], k_settings)
+                else:
+                    quantized[1] = core.staged_quantize_k([key], k_settings)
             else:
                 quantized[1] = fused[1]
             del key, fused
@@ -1716,17 +1951,20 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
         if fused is None:
             norm_rope(query, None, group)
             mask = attention_mask(query, None, group) if callable(attention_mask) else _head_slice(attention_mask, 1, group.q)
+            if sinks is not None:
+                sink_terms[:] = [_sink_lse_correction(query, sink_mean, ratio, head_dim ** -0.5), sink_lse[group.q.start:group.q.stop]]
+                del sink_mean
             quantized[0] = core.staged_quantize_q(query, settings)
         else:
             mask, quantized[0] = _head_slice(attention_mask, 1, group.q), fused[0]
         del fused
         if groups == 1:
-            return finish(gate_(_attend_with_prefix(core, settings, query, quantized, kv_prefix, group.kv) if native else core.staged_attention(query, quantized, settings, mask), group.q))
+            return finish(gate_(_attend_with_prefix(core, settings, query, quantized, kv_prefix, group.kv) if native else attend(query, quantized, mask), group.q))
         if out_columns is not None:  # attended into q's storage, as all heads together are
             if native:
                 _attend_with_prefix(core, settings, query, quantized, kv_prefix, group.kv)
             else:
-                core.staged_attention(query, quantized, settings, mask)
+                attend(query, quantized, mask)
             gate_(query, group.q)
             query_list, query, output = [stream_rows(query, group.q)], None, out_columns
             out_columns.append(query_list)
@@ -1736,10 +1974,11 @@ def _joint_qkv_attention(streams, heads, head_dim, norm_rope, kv_heads=None, nor
         if native:
             _attend_with_prefix(core, settings, output[..., group.q.start:group.q.stop, :], quantized, kv_prefix, group.kv)
         else:
-            core.staged_attention(output[..., group.q.start:group.q.stop, :], quantized, settings, mask)
+            attend(output[..., group.q.start:group.q.stop, :], quantized, mask)
         gate_(output[..., group.q.start:group.q.stop, :], group.q)
         del query
     return finish(output)
 
 
 cuda_graphs.register_key(_graph_key)
+auto_preload.register_setting(lambda: chunker)  # the dynamic preload measures the activations of each mode apart

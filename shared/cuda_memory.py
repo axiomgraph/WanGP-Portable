@@ -175,6 +175,10 @@ def _apply_cuda_settings(argv, config_filename, torch):
         global _vram_debug
         _vram_debug = True
         print(f"[VRAM] Debug mode: allocations of {debug_mb:g} MB and more recorded, a report is written after each generation in <outputs>/vram_debug")
+    from mmgp import diagnostics
+    if debug_mb > 0 or diagnostics.enabled:  # (MMGP_DIAGNOSTICS=1 alone: the diagnostics without the recording of the allocations)
+        diagnostics.enable()
+        print("[VRAM] Offload diagnostics: wasted loads, CUDA graph captures and what stays in VRAM, reported after each generation in <outputs>/offload_diagnostics")
     stack_bytes = int(os.environ.get("WANGP_CUDA_STACK_BYTES", CUDA_STACK_BYTES))
     if stack_bytes > 0:
         torch.zeros(1, device="cuda")  # creates the context, made current in this thread
@@ -185,21 +189,57 @@ def _apply_cuda_settings(argv, config_filename, torch):
 
 
 def write_vram_debug_report(output_dir, label):
-    """With --vram-debug: the report of the generation that just ended, in output_dir/vram_debug; then new peaks for the next one."""
-    if not _vram_debug:
-        return
-    from mmgp.allocator import debug
-    path = os.path.join(output_dir, "vram_debug", f"{time.strftime('%Y-%m-%d-%Hh%Mm%Ss')}_{label or 'generation'}.json")
-    debug.report(path)
-    debug.reset()
-    print(f"[VRAM debug] Report: {path} (summary: {os.path.splitext(path)[0]}.md)")
+    """With --vram-debug: the report of the generation that just ended (or the model release), in output_dir/vram_debug; then new peaks for
+    the next one. With the offload diagnostics (--vram-debug or MMGP_DIAGNOSTICS=1): their report in output_dir/offload_diagnostics, and
+    what they flag in the console."""
+    from mmgp import diagnostics
+    stamp = time.strftime('%Y-%m-%d-%Hh%Mm%Ss')
+    if _vram_debug:
+        from mmgp.allocator import debug
+        path = os.path.join(output_dir, "vram_debug", f"{stamp}_{label or 'generation'}.json")
+        debug.report(path)
+        debug.reset()
+        print(f"[VRAM debug] Report: {path} (summary: {os.path.splitext(path)[0]}.md)")
+    if diagnostics.enabled:
+        lines, flags = diagnostics.report(label)
+        path = os.path.join(output_dir, "offload_diagnostics", f"{stamp}_{label or 'generation'}.md")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as file:
+            file.write("\n".join(lines) + "\n")
+        print(f"[Offload diagnostics] {' '.join(lines[2:4])} Report: {path}")
+        for flag in flags:
+            print(f"[Offload diagnostics] {flag}")
+
+
+IDLE_RELEASE_SECONDS = 60  # after the end of a queue: what the loaded models keep only for a generation in progress goes back to the system
+_idle_release = None
 
 
 def release_ram_cache():
     """The end of a queue: the freed blocks the MMGP RAM allocator kept for reuse go back to the system (between generations of the same model
-    they are kept: the next one reuses them)."""
+    they are kept: the next one reuses them). IDLE_RELEASE_SECONDS later, the loaded models also give back what only serves a generation in
+    progress (mmgp.offload.trim_idle: nothing while one of them is in VRAM or within IDLE_RELEASE_SECONDS of a load, so a generation started
+    meanwhile keeps it all)."""
     from mmgp.allocator import ram
     ram.release()
+    _release_idle_in(IDLE_RELEASE_SECONDS)
+
+
+def _release_idle_in(seconds):
+    global _idle_release
+    import threading
+    if _idle_release is not None:
+        _idle_release.cancel()
+    _idle_release = threading.Timer(seconds, _release_idle)
+    _idle_release.daemon = True
+    _idle_release.start()
+
+
+def _release_idle():
+    from mmgp import offload
+    wait = offload.trim_idle(IDLE_RELEASE_SECONDS)  # models or LoRAs were loaded since: once they have been left alone as long
+    if wait:
+        _release_idle_in(wait)
 
 
 def ram_debug_mark(name):

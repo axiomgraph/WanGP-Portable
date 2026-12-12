@@ -14,7 +14,11 @@ other (proposal_step, run by the runner's chain).
   place, only the positions it reads (block_attend of the target's attention kernels, or the live rows in PyTorch).
 - The head's logits U (h + H latent + b) are computed as U h, once for the 7 rows, plus (U H) latent + U b per token: U H and U b
   are made when the checkpoint loads (draft_head_tensors), so that a token costs a product over 257 columns instead of the vocabulary's 2304.
-  Drafts only: verification by the target is exact whatever the drafter computes.
+  With the GGUF kernel package's candidate selection (use_candidates, as Qwen3.8's drafter heads), a token instead gets the head's input
+  h + H latent + b, a one-bit copy of the head ranks its rows and the 1,024 best of the groups are scored exactly from the head itself;
+  the other tokens get a floor logit (CANDIDATE_ROWS rows: the vocabulary and the padding rows up to a multiple of the groups).
+  A packed target head shares its quantized rows with the drafter. Without candidate selection it scores the combined
+  hidden state directly for each draft. Draft proposals are always verified by the target.
 - Its passes are stages of the target's MMGP graphs (the cache and the buffers below are the engine's registered state)."""
 import os
 
@@ -30,7 +34,18 @@ from .inkling2_core import DRAFT_FEATURES, rms, softcap
 TIED = ("embed", "embed_norm", "unembed")  # the target's modules whose weights the drafter's stages read (Inkling2Draft.tied)
 REWIND_ROWS = 4096  # positions a window ring keeps beyond its window: a rewind up to this far leaves the drafts their whole context
 CONFIDENT = "confident_drafts" not in os.environ.get("WGP_INKLING2_DISABLE", "").split(",")  # disabled: the automatic count from the measured history only (MeasuredDrafts), for comparisons
+CANDIDATES = "draft_candidates" not in os.environ.get("WGP_INKLING2_DISABLE", "").split(",")  # the head's best rows by a one-bit copy, then scored exactly (use_candidates); disabled: the whole vocabulary at each draft, for comparisons
+CANDIDATE_ROWS = 200192  # the head rows the one-bit copy ranks: the 200,058 tokens and the table's padding rows up to a multiple of its 256 groups
 IN_PLACE = "draft_attention" not in os.environ.get("WGP_INKLING2_DISABLE", "").split(",")  # the block's keys and values written at its positions in the caches, attended there up to the block (the target's attention kernels when it has them); disabled: the previous path (copies of the whole caches, scores over all their rows), for comparisons
+
+
+def _linears(x, *modules):
+    """x through each module's weight, the short passes of a block (at most 16 rows) by the target's row kernels in one launch, the others
+    by the library (the same products as the modules', other rounding of a few sums: drafts only)."""
+    rows = inkling2._LINEAR
+    if rows is not None and x.is_cuda and x.shape[0] <= rows.ROWS and len(modules) <= rows.SEGMENTS and rows.supported(x.device):
+        return rows.linears([(x, module.weight) for module in modules])
+    return [module(x) for module in modules]
 
 
 def _rotate(x, cos, sin):
@@ -60,7 +75,7 @@ class Inkling2Draft(nn.Module):
     method = "dspark"
     confident_drafts = CONFIDENT  # an automatic count chooses each window's drafts from the head's probabilities of that window's drafts (engine.draft_sources.ConfidentDrafts)
 
-    def __init__(self, config, target):
+    def __init__(self, config, target, packed_head=False):
         """config: the checkpoint's mtp_config; target: the Inkling2ForCausalLM whose token table, head and features it reads."""
         super().__init__()
         self.__dict__["target"] = target  # not a submodule: the drafter is one of the target's
@@ -80,12 +95,40 @@ class Inkling2Draft(nn.Module):
         head.markov_w1 = nn.Embedding(target.c.vocab_rows, self.rank, dtype=torch.bfloat16)
         head.rnn_proj = nn.Linear(2 * self.rank + 2 * hidden, 3 * self.rank, dtype=torch.bfloat16)
         head.hidden_out = nn.Linear(self.rank, hidden, dtype=torch.bfloat16)
-        self.register_buffer("head_latent", torch.empty(self.draft_vocab_size, self.rank + 1, dtype=torch.bfloat16))  # U H | U b (draft_head_tensors)
+        if not packed_head:
+            self.register_buffer("head_latent", torch.empty(self.draft_vocab_size, self.rank + 1, dtype=torch.bfloat16))
         # the target's tensors its stages read (the anchor's embedding, the head), tied to them (draft_head_tensors): the same tensors, which MMGP
         # counts once and places as the target's, are also the drafter's weights, which its graphs may read and whose changes they follow
-        self.tied = _Tensors(**{name: getattr(target, name).weight.shape for name in TIED})
+        self.tied = _Tensors(**{name: getattr(target, name).weight.shape for name in TIED if not (packed_head and name == "unembed")})
+        self.packed_head = None
         self._keys = self._values = self._rnn = None
         self._length = 0
+        self.candidates = False  # use_candidates
+
+    def use_candidates(self, bits=None, scale=None, ids=None):
+        """Prepare the recurrence and the seven hidden states used for candidate scoring. A packed head owns its candidate buffers."""
+        from shared.qtypes.gguf import _DRAFT_HEAD_GROUPS, _DRAFT_HEAD_KEEP
+        if self.packed_head is None:
+            self.register_buffer("candidate_bits", bits, persistent=False)
+            self.register_buffer("candidate_scale", scale, persistent=False)
+            self.register_buffer("candidate_ids", ids, persistent=False)
+            self.register_buffer("candidate_rows", torch.empty(_DRAFT_HEAD_GROUPS * _DRAFT_HEAD_KEEP, self.hidden, dtype=torch.bfloat16), persistent=False)
+            self.head_latent = torch.empty(0, self.rank + 1, dtype=torch.bfloat16)
+        self.register_buffer("slot_states", torch.zeros(self.block_size - 1, self.hidden, dtype=torch.bfloat16), persistent=False)  # the block's 7 slots before the head
+        # the recurrence's two products in one, float32 once: [previous token's Markov row | state] -> its 3 x rank inputs
+        weight = self.markov_head.rnn_proj.weight
+        self.register_buffer("base_weight", weight[:, 2 * self.rank:2 * self.rank + self.hidden].float().contiguous(), persistent=False)
+        self.register_buffer("recurrence_weight", torch.cat((weight[:, self.rank:2 * self.rank], weight[:, :self.rank]), 1).float().contiguous(), persistent=False)
+        self.candidates = True
+
+    def bind_packed_head(self, source):
+        from shared.qtypes.gguf import GGUFCandidateRowsLinear, GGUFFirstRowsLinear, draft_candidates_supported
+        if CANDIDATES and draft_candidates_supported(source, CANDIDATE_ROWS):
+            self.packed_head = GGUFCandidateRowsLinear(source, CANDIDATE_ROWS, packed_only=True)
+            self.use_candidates()
+        else:
+            self.packed_head = GGUFFirstRowsLinear(source, source.row_count, packed_only=True)
+            self.register_buffer("slot_states", torch.empty(self.block_size - 1, self.hidden, dtype=torch.bfloat16), persistent=False)
 
     # the context cache -------------------------------------------------------------------------------------------------------------
     def prepare_cache(self, max_length, device, dtype):
@@ -163,7 +206,7 @@ class Inkling2Draft(nn.Module):
 
     def _normed(self, x, heads, norm, cos, sin):
         dtype = x.dtype
-        return _rotate(rms(x.view(-1, heads, self.dim), self.eps, norm.weight).to(dtype), cos, sin).to(dtype)
+        return _rotate(inkling2.norm(x.view(-1, heads, self.dim), self.eps, norm.weight, dtype), cos, sin).to(dtype)  # the fused row kernel where it runs
 
     def _append(self, features, first):
         """Keys, values and head input of the positions first.. from their target features [rows, 4, hidden], written by position."""
@@ -175,8 +218,9 @@ class Inkling2Draft(nn.Module):
             attention = layer.self_attn
             context = rms(mixed[:, index], self.eps, layer.dflare_norm.weight).to(dtype)
             rows = positions % self._keys[index].shape[0]
-            self._keys[index].index_copy_(0, rows, self._normed(attention.k_proj_ctx(context), self.kv_heads, attention.k_norm_ctx, cos, sin))
-            self._values[index].index_copy_(0, rows, attention.v_proj_ctx(context).view(count, self.kv_heads, self.dim))
+            keys, values = _linears(context, attention.k_proj_ctx, attention.v_proj_ctx)
+            self._keys[index].index_copy_(0, rows, self._normed(keys, self.kv_heads, attention.k_norm_ctx, cos, sin))
+            self._values[index].index_copy_(0, rows, values.view(count, self.kv_heads, self.dim))
         head = self.markov_head
         self._rnn.index_copy_(0, positions % self._ring, F.linear(rms(mixed[:, -1], self.eps, head.dflare_norm.weight), head.rnn_proj.weight[:, -self.hidden:].float()))
         self._high.copy_(torch.maximum(self._high, positions[-1:] + 1))
@@ -260,16 +304,17 @@ class Inkling2Draft(nn.Module):
             kept = torch.minimum((self._high - self._ring).clamp_min(0), cursor)
         for index, layer in enumerate(self.layers):
             attention = layer.self_attn
-            x = rms(h, self.eps, layer.input_layernorm.weight).to(dtype)
-            q = self._normed(attention.q_proj(x), self.heads, attention.q_norm, cos, sin)
-            k = self._normed(attention.k_proj(x), self.kv_heads, attention.k_norm, cos, sin)
-            v = attention.v_proj(x).view(rows, self.kv_heads, self.dim)
+            x = inkling2.norm(h, self.eps, layer.input_layernorm.weight, dtype)
+            q, k, v = _linears(x, attention.q_proj, attention.k_proj, attention.v_proj)
+            q, k, v = self._normed(q, self.heads, attention.q_norm, cos, sin), self._normed(k, self.kv_heads, attention.k_norm, cos, sin), v.view(rows, self.kv_heads, self.dim)
             output = self._attend(index, q, k, v, places, kept) if IN_PLACE else self._attend_copies(index, q, k, v, cursor)
-            h = h + attention.o_proj(output)
+            h = h + _linears(output.reshape(rows, -1), attention.o_proj)[0]
             q = k = v = output = None
-            x = rms(h, self.eps, layer.post_attention_layernorm.weight).to(dtype)
-            h = h + layer.mlp.down_proj((F.silu(layer.mlp.gate_proj(x).float()) * layer.mlp.up_proj(x).float()).to(dtype))
-        return rms(h, self.eps, self.norm.weight).to(dtype)
+            x = inkling2.norm(h, self.eps, layer.post_attention_layernorm.weight, dtype)
+            gate, up = _linears(x, layer.mlp.gate_proj, layer.mlp.up_proj)
+            h = h + _linears((F.silu(gate.float()) * up.float()).to(dtype), layer.mlp.down_proj)[0]
+            gate = up = None
+        return inkling2.norm(h, self.eps, self.norm.weight, dtype)
 
     def draft_stage(self, anchor, base, unary):
         """The block after the token anchor (cuda_graphs.run stage). Into base [7, 3 * rank]: what the head's recurrence reads of each
@@ -277,8 +322,14 @@ class Inkling2Draft(nn.Module):
         head, states = self.markov_head, self._block(anchor)[1:]
         last = self._rnn.index_select(0, (self._cursor - 1).clamp_min(0) % self._ring)
         last = last * (self._cursor > (self._high - self._ring).clamp_min(0)).to(last.dtype)  # no committed position, or one the ring lost
-        base.copy_(F.linear(states.float(), head.rnn_proj.weight[:, 2 * self.rank:2 * self.rank + self.hidden].float(), head.rnn_proj.bias.float()) + last)
-        unary.copy_(F.linear(states, self.tied.unembed[:self.draft_vocab_size]))
+        if self.candidates:  # the slots' share of the recurrence, its weight converted once (use_candidates)
+            base.copy_(F.linear(states.float(), self.base_weight, head.rnn_proj.bias.float()) + last)
+        else:
+            base.copy_(F.linear(states.float(), head.rnn_proj.weight[:, 2 * self.rank:2 * self.rank + self.hidden].float(), head.rnn_proj.bias.float()) + last)
+        if self.candidates or self.packed_head is not None:
+            self.slot_states.copy_(states)
+        else:
+            unary.copy_(F.linear(states, self.tied.unembed[:self.draft_vocab_size]))
 
     def propose(self, anchor, start_position=None, embedding=None, output=None):
         """(base, unary) of the block after the token anchor: what proposal_step turns into the logits of each draft."""
@@ -287,8 +338,8 @@ class Inkling2Draft(nn.Module):
             cuda_graphs.run(self, self._anchor, self._base, self._unary, owner=self.target, method="draft_stage", enabled=self._graphed())
         return self._base, self._unary
 
-    def proposal_step(self, index, base, unary, previous, state=None):
-        """Draft index of the chain: (float32 logits, no confidence, the recurrence's state for the next draft). previous: the token before it."""
+    def _recurrence(self, base, previous, state):
+        """The head's recurrence for a draft: (its latent, the state for the next draft)."""
         head, rank = self.markov_head, self.rank
         previous = torch.as_tensor(previous, dtype=torch.long, device=base.device)
         weight = head.rnn_proj.weight[:, :2 * rank].float()
@@ -296,7 +347,39 @@ class Inkling2Draft(nn.Module):
         if state is not None:
             raw = raw + F.linear(state, weight[:, :rank])
         gate, candidate, latent = torch.sigmoid(raw[:rank]), torch.tanh(raw[rank:2 * rank]), torch.tanh(raw[2 * rank:])
+        return latent, (1 - gate) * candidate if state is None else gate * state + (1 - gate) * candidate
+
+    def candidate_step(self, index, base, previous, state=None):
+        """Draft index of the chain through the head's candidates (use_candidates): (float32 soft-capped logits of the rows, the rows' token
+        ids (int64; padding rows beyond the vocabulary at the floor logit), the recurrence's state). The other tokens are at the floor."""
+        from shared.qtypes.gguf import _DRAFT_HEAD_FLOOR, select_candidate_rows
+        head, rank = self.markov_head, self.rank
+        previous = torch.as_tensor(previous, dtype=torch.long, device=base.device)
+        inputs = torch.cat((head.markov_w1(previous).float().reshape(-1), state if state is not None else base.new_zeros(rank)))
+        raw = base + F.linear(inputs, self.recurrence_weight)  # a zero state adds exact zeros: the first draft's terms as _recurrence's
+        gate, candidate, latent = torch.sigmoid(raw[:rank]), torch.tanh(raw[rank:2 * rank]), torch.tanh(raw[2 * rank:])
         state = (1 - gate) * candidate if state is None else gate * state + (1 - gate) * candidate
+        x = (self.slot_states[index].float() + head.hidden_out(latent.to(head.hidden_out.weight.dtype)).float()).to(torch.bfloat16)  # the head's input h + H latent + b
+        if self.packed_head is None:
+            rows = select_candidate_rows(x, self.candidate_bits, self.candidate_scale, self.candidate_ids)
+            scores = F.linear(x, torch.index_select(self.tied.unembed, 0, rows, out=self.candidate_rows))
+        else:
+            scores, rows = self.packed_head.score_candidates(x)
+        exact = softcap(scores.float(), self.cap)
+        return exact.masked_fill(rows >= self.draft_vocab_size, _DRAFT_HEAD_FLOOR), rows, state
+
+    def proposal_step(self, index, base, unary, previous, state=None):
+        """Draft index of the chain: (float32 logits, no confidence, the recurrence's state for the next draft). previous: the token before it."""
+        if self.candidates:
+            from shared.qtypes.gguf import _DRAFT_HEAD_FLOOR
+            scores, rows, state = self.candidate_step(index, base, previous, state)
+            logits = torch.full((CANDIDATE_ROWS,), _DRAFT_HEAD_FLOOR, dtype=torch.float32, device=scores.device).scatter_(0, rows, scores)
+            return logits[:self.draft_vocab_size], None, state
+        latent, state = self._recurrence(base, previous, state)
+        if self.packed_head is not None:
+            shifted = self.markov_head.hidden_out(latent.to(self.markov_head.hidden_out.weight.dtype))
+            x = (self.slot_states[index].float() + shifted.float()).to(self.slot_states.dtype)
+            return softcap(self.packed_head(x)[:self.draft_vocab_size].float(), self.cap), None, state
         own = F.linear(torch.cat((latent, latent.new_ones(1))).to(self.head_latent.dtype), self.head_latent)
         return softcap(unary + own.float(), self.cap), None, state
 
@@ -306,10 +389,14 @@ def draft_state_dict(state_dict, prefix="mtp."):
     return {prefix + name: tensor for name, tensor in state_dict.items()}
 
 
-def draft_head_tensors(vocab, rows=16384):
+def draft_head_tensors(vocab, rows=16384, packed=False):
     """A postprocess_sd of MMGP's loader: the drafter's head through the target's, [U H | U b] over the vocab token rows of U (see the
     module docstring), in the drafter's dtype."""
     def add(state_dict, quant_map=None, tied_map=None):
+        if packed:
+            for name in ("embed", "embed_norm"):
+                state_dict[f"mtp.tied.{name}"] = state_dict[f"{name}.weight"]
+            return state_dict, quant_map, tied_map
         unembed, head = state_dict["unembed.weight"], "mtp.markov_head.hidden_out."
         extended = torch.cat((state_dict[head + "weight"].float(), state_dict[head + "bias"].float()[:, None]), 1)
         state_dict["mtp.head_latent"] = torch.cat([(unembed[start:min(vocab, start + rows)].float() @ extended).to(unembed.dtype) for start in range(0, vocab, rows)])

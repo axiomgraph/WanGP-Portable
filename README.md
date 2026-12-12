@@ -2,31 +2,43 @@
 
 -----
 <p align="center">
-<b>WanGP by DeepBeepMeep : The best Open Source Generative Models Accessible to the GPU Poor</b>
+<b>WanGP by DeepBeepMeep: The Best Open-Source Generative Models, Accessible to the GPU Poor</b>
 </p>
 
-WanGP is a one-stop super app for open source generative models: create videos, images, music, speech and 3D assets, then step inside interactive worlds. Run locally on your own GPU, use the browser interface, or let **Deepy Prime** turn your ideas into finished creations.
+WanGP is a one-stop super app for open-source generative models: create videos, images, music, speech and 3D assets, then step inside interactive worlds. Run supported models locally with as little as **4 GB of VRAM and 8 GB of RAM**. Use the browser interface or the web app on your phone, or let the built-in **Deepy Prime agent** or an external **MCP agent** turn your ideas into finished creations.
 
 ## Highlights
 
 | Modality | Supported models |
 | --- | --- |
-| **Video** | **Wan 2.1/2.2** and derived models, **MiniMax H3**, **LTX-2/2.3/2.5**, **Hunyuan Video 1/1.5**, **LongCat**, **Kandinsky**, **LTXV**, **MagiHuman** |
-| **Image** | **Fibo 2.0**, **Flux 3 Klein** and **Flux 1/2**, **MOSS Image / Edit**, **Krea 2**, **Qwen Image**, **Z-Image**, **SenseNova**, **Ideogram 4**, **HiDream** |
-| **Audio / TTS** | **Fish Audio Drama 3**, **MOSS-TTS v1.5**, **Qwen3 TTS**, **MiniMax H3 Voice Clone**, **Ace Step 1/2/XL**, **Omnivoice**, **Index TTS2/2.5**, **KugelAudio**, **HeartMula**, **Chatterbox**, **Minimax Music**, **Stable Audio 3** |
-| **3D** | **Hunyuan3D 2.1**, **TRELLIS.2**, **TripoSG**, **TripoSplat** (including **Idol**), **PartCrafter**, **WorldMirror 2.0**, **MapAnything**, **Depth Anything 3 Points**, **MoGe-2** |
-| **Interactive worlds** | **Hy-Nomas 8B** from text; **EVOKE Turbo 14B** from an image. Walk, look around, introduce events and save your journey. |
+| **Video** | **Wan 2.1/2.2** and derived models, **MiniMax H3** (including **pi-H3** and **Viggle**), **LTX-2/2.3/2.5**, **Hunyuan Video 1/1.5**, **LongCat Video / Avatar**, **Kandinsky 5/6**, **LTX Video**, **MAGI-2**, **MAGI-Human** |
+| **Image** | **Fibo 2.0**, **FLUX 1/2** and derived models, **FLUX.3 Klein**, **MOSS Image / Edit**, **Krea 2**, **Qwen Image / Edit / Layered**, **Qwen Image 2.1**, **Z-Image**, **SenseNova U1.5/U1.6**, **Ideogram 4 / 4.6**, **HiDream O1**, **Ming Image 0.1/0.2 Design / Design-Layer**, **MiniMax H3-Image / P-H3-Image** |
+| **Speech / TTS** | **Fish Audio Drama 3**, **MOSS-TTS v1.5**, **Qwen3 TTS**, **MiniMax H3 Voice Clone**, **OmniVoice**, **Index TTS 2/2.5**, **KugelAudio**, **Chatterbox**, **ZONOS3 Mini**, **AuK / AuK Flash**, **DramaBox Audio**, **Scenema Audio** |
+| **Music / sound effects** | **[ACE Music](https://acemusic.ai) V1 Flash**, **ACE-Step 1.0/1.5/XL**, **HeartMuLa**, **YuE2**, **MiniMax Music 3**, **Stable Audio 3** |
+| **Transcription** | **Nemotron 3.5 Transcribe** |
+| **3D assets** | **Hunyuan3D 2.1**, **TRELLIS.2**, **TripoSG**, **TripoSplat / Idol**, **Pixal3D**, **PartCrafter**, **GeoSAM2**, **Hi3D**, **SUPRA-Tex**, **AnimateAnyMesh**, **Qwen3.5 GLB 3D Coder** |
+| **3D reconstruction** | **WorldMirror 2.0**, **LingBot-Map 2**, **MapAnything**, **Depth Anything 3 Points**, **MoGe-2** |
+| **Interactive worlds** | **Hy-Nomas 8B**, **EVOKE Turbo 14B**, **pi-H3 World 20B**, **SolarWM**, **ABot-World**. Explore with keyboard controls and save your journey. |
 
-### Create a World, Then Explore It
+### Ready-to-Use WanGP Apps
 
-- **Keyboard exploration**: open a generated world in the **Worlds gallery**, press **Explore**, and walk with WASD while the arrow keys turn the camera. Each move generates the next part of the scene.
-- **Keep what you discover**: capture a view, record the journey as a video, or **Save World** to resume later. Continue a saved `.wgpworld` with movement instructions or ask Deepy to extend it.
-- **Choose your tradeoffs**: adjust memory and, for Hy-Nomas, quality and move length. **8 GB of VRAM is enough to get started**; exploration speed depends on the model, settings and GPU.
+#### [Media Flow](docs/MEDIA_FLOW.md)
 
-### Deepy Prime — From an Idea to a Finished Creation
+- **Improve existing media**: restore, upscale, smooth or outpaint images and videos, individually or in whole folders.
+- **Long videos, low memory**: process footage in chunks, preserve the original soundtrack, and stop and resume without starting over.
 
+#### [Showrunner](docs/SHOWRUNNER.md)
+
+- **From idea to finished production**: create a music video, short film, ad, trailer or illustrated story.
+- **Let Deepy handle production**: it plans shots, generates and checks takes, and assembles the edit, so you can focus on direction.
+- **Keep creative control**: review the storyboard, choose takes, adjust the timeline and request changes in chat before exporting.
+
+### Deepy Prime — your 100% Local Agent
+
+- **Powered by leading LLMs**: choose Deepy's brain from **Qwen4 35B-A3B**, **Qwen3.8 27B / Flash-Next** and **Inkling 2 Mini**.
+- **Huge models, one consumer PC**: a powerful local LLM and a large generation model usually cannot fit together in a consumer GPU's VRAM. WanGP's advanced memory management makes the most of RAM and VRAM to run both on the same PC, with fast switching between Deepy and your generation models.
 - **A local creative assistant**: plan and run image, video, speech, music, 3D and world generation, inspect the results, and refine them in chat.
-- **More context in the same VRAM**: the **Q4 KV cache** fits roughly x4 the conversation context within the same memory budget.
+- **More context in the same VRAM**: the **Q4 KV cache** fits roughly four times as much conversation context within the same memory budget.
 - **Research and find resources**: optional web search finds facts and visual references; Deepy can also find compatible LoRAs on Hugging Face and Civitai. Web access is off by default; Civitai downloads need your API key.
 - **Create with Python and Media Flow**: make exact lettering, charts, subtitles and procedural 3D props; automate batches and restore, upscale or smooth long videos while preserving their audio.
 - **Deepy Apps — development preview**: ask Deepy to build games, interactive stories, music toys and explorable 3D scenes using generated assets. Play them in WanGP, keep progress, share `.wgpapp` files and continue improving them in later chats.  
@@ -36,35 +48,40 @@ WanGP is a one-stop super app for open source generative models: create videos, 
 ### Run More Models on More Hardware
 
 - **Low VRAM requirements**: run select models with as little as **4 GB of VRAM**.
-- **Older Nvidia GPU support**: use GTX 10XX, RTX 20XX, and newer cards.
+- **Older NVIDIA GPU support**: use GTX 10XX, RTX 20XX, and newer cards.
 - **AMD GPU support**: run on RDNA 4, 3, 3.5, and 2 hardware; see the Installation section below.
-- **Fast latest-GPU performance**: take advantage of modern GPU acceleration.
+- **Fast performance on newer GPUs**: take advantage of specialized acceleration kernels.
 - **Full web interface**: generate, manage, and reuse outputs from an easy browser UI.
-- **LoRA customization**: adapt each model with LoRAs, reuse LoRAs stored in another App.
-- **Many quantized checkpoint formats**: use int8, fp8, gguf, NV FP4, and Nunchaku.
+- **LoRA customization**: adapt models with compatible LoRAs, including those stored in another app.
+- **Quantized checkpoints**: use INT8, FP8, GGUF, NVFP4 and Nunchaku models.
 - **Architecture-aware downloads**: automatically fetch the model files suited to your hardware.
-- **Finetunes**: add your own finetunes / checkpoints or the ones you found on Hugging Face or CivitAI
+- **Finetunes**: add your own fine-tuned models and checkpoints, or download them from Hugging Face or Civitai.
 - **Generation queue**: line up videos, images, and audio jobs, then come back later.
 - **Headless mode**: launch batches from the command line for images, videos, and audio.
 - **WanGP API**: add generative capabilities to your own apps.
-- **MCP Interface**: external agents can access to all WanGP features and their activity is  visible in the Web interface.
+- **MCP interface**: external agents can access WanGP's features, with their activity visible in the web interface.
 
 ### Built-In Creation Tools
 
 - **Video, image, audio, 3D and Worlds galleries**: browse generations, inspect 3D assets, explore worlds and reuse outputs as new inputs.
 - **Reusable settings**: extract settings from any generation, create templates, and share them.
 - **Per-model prompt enhancer**: improve prompts with model-specific syntax and expectations.
-- **Input preparation tools**: use the mask editor, background remover, pose/depth/flow extractors, speaker diarization, and background noise/song remover.
+- **Input preparation tools**: use the mask editor, background remover, pose/depth/flow extractors and speaker diarization.
 - **Offline workflows**: keep generation and Deepy local; use `--offline` to require already-downloaded files and prevent automatic downloads.
-- **Temporal and spatial upsampling**: improve outputs with DLLS5, RIFE, FlashVSR, RelayVSR, SeedVR and Lanczos.
-- **Audio postprocessing**: generate soundtracks with MMAudio, replace voices with SeedVC, or remux a video with any soundtrack.
-- **Ready-to-use Plugins**: Gallery Browser, Motion Designer, Models/Checkpoints Manager, CivitAI browser and downloader, and more.
+- **Image and video upscaling**: enlarge outputs with **DLSS 5**, **FlashVSR / FlashVSR+ Turbo**, **RelayVSR**, **SeedVR2**, **PiD**, **Chain-of-Zoom**, **Kandinsky ImageSR 2.0**, **LTX 2.3/2.5** and **Lanczos**.
+- **Frame interpolation**: smooth motion with **RIFE** or **DLSS Frame Generation**.
+- **Visual refinement**: restore detail with **LTX 2.5 Detail Refiner**, improve faces with **H3 Face Refiner** or **TaoMate-FVSR**, and add **Film Grain**.
+- **VAE upscaling**: combine decoding and enlargement during supported **Wan**, **Qwen**, **Krea** and **MiniMax H3** generations.
+- **SVG vectorization**: turn images into editable vector drawings with **Unlimited-SVG Vectorizer**.
+- **Audio postprocessing**: generate soundtracks with **MMAudio** or **PrismAudio**, replace voices with **SeedVC**, remove music, background noise or vocals, or attach your own soundtrack.
+- **3D postprocessing**: refine meshes with **Hi3D** and texture them with **Hunyuan3D 2.1 Paint**, **SUPRA-Tex**, **Pixal3D** or **TRELLIS.2**.
+- **Ready-to-use plugins**: Gallery Browser, Motion Designer, Models/Checkpoints Manager, Civitai browser and downloader, and more.
 
-**Discord Server to get Help from the WanGP Community and show your Best Gens:** https://discord.gg/g7efUW9jGV
+**Get help from the WanGP community and share your best creations on Discord:** https://discord.gg/g7efUW9jGV
 
-**Follow DeepBeepMeep on Twitter/X to get the Latest News**: https://x.com/deepbeepmeep
+**Follow DeepBeepMeep on Twitter/X for the latest news:** https://x.com/deepbeepmeep
 
-**Official WanGP Web Site**: https://wangp.ai/
+**Official WanGP website:** https://wangp.ai/
 
 > [!IMPORTANT]
 > **WanGP is free to use locally, at home or at work.** The official project will never ask you to pay a license fee, subscription, or donation to run WanGP on your own computer (see the license for terms). If you like WanGP, a ⭐ [star on GitHub](https://github.com/deepbeepmeep/WanGP) is always appreciated: it helps others find the project.
@@ -81,10 +98,94 @@ WanGP is a one-stop super app for open source generative models: create videos, 
 - [🔗 Related Projects](#-related-projects)
 
 
-## 🔥 Latest Updates : 
+## 🔥 Latest Updates
+## 12th of December 2026: WanGP v21.20 - A Face for Deepy
+- **ACE Music V1 Flash**: **new Best Music Generator in town**. Compose directly or guide the performance with a **generated ABC score**, your own score, or music transcribed from audio. Control **tempo, key, meter and target duration**, and optionally save the **song plan, ABC notation and MIDI** alongside the audio.
+
+- **Avatar App**: speak or type to an animated character powered by **Deepy Prime** & **Vidu S3**, with its own personality, portrait and voice. Chat one-to-one or bring together **up to three characters**, interrupt them naturally and resume conversations later. They can **search the internet** when Deepy's web access is enabled, and **create images, videos, music and sounds** for you to keep in your gallery. Runs from **16 GB of VRAM**, with a delay before each video reply at that size; **24 GB+ is recommended for real-time animation**. Open **Avatar** from the app bar. [Avatar guide](docs/AVATAR.md).
+
+- **Vidu S3 Avatar**: turn a **portrait and a voice recording or song** into a talking or singing character, with lip sync, expressions and gestures guided by your prompt. Add up to **three reference images** for outfits, props or backgrounds, or use **Live Microphone** to animate the character as you speak. Watch the video appear live in the gallery as it is generated.
+
+- **Vidu S3 Edit + Avatar — Live Upsampling**: refine and enlarge your videos with **DLSS 5 Neural Rendering**, with scaling from **1.5× to 3×**, and smooth motion with **DLSS Frame Generation** (**2×** doubles the frame rate). Both apply as the video is generated, improving the **live preview and saved video**, including live camera edits and microphone-driven avatars. Enable them in **Post Processing** on supported **RTX GPUs on Windows**. The extra GPU work can reduce real-time performance. [DLSS setup](docs/DLSS5.md).
+
+- **Ideogram v4.6**: generate and edit images in **2, 4 or 8 steps** with an experimental community adaptation of the TurboTime LoRA. Start with **TurboTime 4 Steps** for about **2× faster generation** than the native 12 steps, with comparable quality. **2 Steps** is about **4× faster**, with harsher contrast and less reliable fine details and text; **8 Steps** is the more conservative choice, with a smaller speed gain. Apply **Native 12 Steps (Reset)** to return to the original settings.
+
+- **Grog3D**: build a **complete 3D mesh of a room or place** from **one to sixteen photos**, video frames, or a mixture of both. Choose **Textured Mesh (PBR)** for a scene ready to explore in the 3D viewer, or **Geometry Only** for a faster result. Grog3D fills in unseen areas with plausible geometry and textures, so those parts are imagined. Use **Outdoor** for gardens, courtyards and other open scenes. Released for **non-commercial research use**.
+
+- **Kandinsky 6 Pro PDD**: generate **5-second videos with lip-synced speech, music and sound effects in 8 steps**. NVIDIA FastGen's distilled **30B Pro** runs slightly faster than Pro Distilled, with the same memory needs. **Text prompts only**; use Pro Distilled for a start image.
+
+## 10th of December 2026: WanGP v21.11 - It's Real Time, Baby!
+
+- **Vidu S3 Edit — Realtime Edits**: change your outfit or background **live**, at **30 fps at 480p on an RTX 5090**, or around **14 fps at 1376×768 with NVFP4** using *WanGP ultra optimized engine*. Guide the makeover with up to **two reference images**, or edit existing videos while preserving their motion and soundtrack.
+
+  Click the **live button under Control Video**, then **Generate**. For 30 fps, choose **Real Time, Unlock FPS**, **LightVAE** and **Memory Profile 1 or 3**, with enough VRAM to keep the model loaded. For better edits, use the **Prompt Enhancer** after starting the camera or loading your video.
+
+- **Ideogram v4.6**: generate and edit images in **12 steps**, about **3× faster than v4**, with **half the model memory**. Use **Magic Prompt** to build structured **JSON prompts**, or arrange elements visually with the **Prompt Helper**. No curly-brace wrestling required! **Snapback** preserves untouched areas of the main reference image; turn it off for a full restyle.
+
+- **H3 Reference Compression**: up to **2× faster Ref2VA generation** with control videos or reference images. Enable **Compress Control Video and Reference Frames** to skip static and repeated content. Start with **On**; **Strong** can lose detail in busy scenes. Off by default; requires **Step Skipping > No Skipping**.
+
+- **Qwen4 — Reads Faster**: **Deepy and Showrunner** read long contexts **about 2× faster**, with short follow-up reads **up to nearly 3× faster** once warmed up, when the model fits in VRAM. Gains depend on prompt length and available memory.
+
+## 7th of December 2026: WanGP v21.01 - The Alpha and the Omega
+
+- **Qwen4 35B-A3B — More Brain, Less Waiting**: our fastest and smartest local brain yet powers **Deepy Prime and Showrunner on supported GPUs with at least 8 GB of VRAM**, reaching **600 tokens/s at peak on an RTX 5090** for faster planning, writing and tool calls. Smaller GPUs also use system RAM and the CPU.
+
+  On a fresh installation with an NVIDIA GPU and **8 GB+ VRAM**, WanGP selects a suitable version with a **64K context**, ready for Showrunner; existing settings are preserved. Choose Qwen4 in **Configuration > Deepy / Prompt Enhancer**. **IQ2_XS** trades some precision for speed on **10–16 GB cards**; **Faster CPU Experts** helps **8–12 GB cards**. **Uncensored** defaults to On; disabling it slightly improves speed and precision. Optional **DFlash2** can accelerate code and reasoning, depending on the prompt and available VRAM.
+
+  **Update all your kernels**, including **WGPKernels** and **GGUF kernels**, using **WanGP Manager** for the new speedups and precision fixes. [Deepy setup](docs/DEEPY.md#local-llm-quantization) · [Kernel guide](docs/INSTALLATION.md).
+
+- **Smart Streaming from Disk — Very Low RAM Support**: run checkpoints larger than your system RAM. WanGP keeps reusable weights in RAM and streams the rest from disk, reducing duplicate copies and **out-of-memory failures** while preserving useful cached weights. This puts more models within reach of smaller PCs.
+
+  **MAGI-2's 70 GB checkpoint should now run with only 10 GB of RAM!** Expect significantly slower generation: weights must be read repeatedly, making drive speed crucial. Enough RAM to hold the model still gives the fastest results.
+
+  Available on **Windows and Linux x86-64** in **Configuration > RAM/VRAM Management > Direct Checkpoint Reads**. The default **Auto - Cache First** measures your drive and preserves cached weights when RAM allows, speeding up model switching and restarts. **Auto - Direct First** favors initial loading and reduces duplicate caching, but may reread weights when returning to a model. [Details](docs/CLI.md#direct-checkpoint-reads).
+
+- **AnyFlow 2.0**: **4-step accelerator profiles** for **FLUX.3 Klein Base** images and **MiniMax H3 T2VA / Ref2VA** videos with stereo audio. Apply the matching profile to load its adapters and sampling schedule.
+
+- **pi-H3 1.5**: now the default for **2- and 4-step DWD** on full **33B** and Pruned **20B** models: closer to your start image, less flicker, same speed, no video decoding. Select **pi-H3 Release > 1.0** to use the previous version. New **pi-H3 1.5 FL2VA 2 Steps / 4 Steps** profiles also support regular and Pruned FL2VA.
+
+- **SolarWM**: explore a world with precise camera controls from a **start image and scene description**. Choose **Worlds > Explore**: **WASD** moves, **arrow keys** turn and tilt. It retrieves older views when revisiting places; save and resume later. Each **0.7-second move** takes about **5 seconds at 832×480 on an RTX 5090** with weights in VRAM. Output is silent; text events are unsupported.
 
 
-## 24th of November 2026: WanGP v20.20 - No Time to Wait for a Gen
+## 2nd of December 2026: WanGP v20.40 - Drawing the Line
+
+- **H3 Lightx2v Turbo Fusion LoRAs**: Lightx2v, Pika Flex and Larry Turbo combined into one acceleration LoRA, available in **4-step and 8-step** profiles for **Ref2VA, Pruned Ref2VA and TTS**. Choose **Lightx2v Ref2V Fusion** in the accelerator profiles; the **8-step** version is now recommended for Ref2VA and is used by Deepy's existing Lightx2v templates.
+
+- **SVG Support**: view vector drawings in the **Gallery**, zoom without losing sharpness, and reuse them as **start or reference images** for models. WanGP converts the drawing to pixels when an image input needs them and preserves generation settings in SVG outputs.
+
+- **Unlimited-SVG Vectorizer**: turn an image into an **editable vector drawing**, directly from **Post Processing**, **Late Post Processing**, **Media Flow** or **Deepy**. Choose **Exact** for logos, icons and diagrams, or **Artistic** for photos and paintings. Save **SVG**, **PNG + SVG File** or **PNG Only**, and open the **Preview** panel to watch the drawing take shape. [Vectorizer guide](docs/SPATIAL_UPSAMPLERS.md#unlimited-svg-vectorizer).
+
+- **Qwen Image 2.1 Turbo DWD 7B**: **8-step** image generation and editing with up to **10 reference images**, with the final step drawing the pixels directly. Skipping VAE decoding reduces time and VRAM use, especially at **2K**. Results stay close to Turbo, with slightly softer fine textures. This version does not support masks, outpainting or RGBA output.
+
+- **Ming Image 0.2 Design-Layer**: split a finished design or character illustration into **transparent PNG layers**, also saved together in a **ZIP**. Adds **character-rigging parts** and **bounding-box object extraction** to the existing design decomposition. The optional **Build a Character-Rigging Layer Plan** prompt enhancer helps separate hair, facial features, clothing and limbs for 2D animation.
+
+- **RTX Spark Support**: for those fortunate to have one of these high end laptops, WanGP supports now their **shared-memory architecture** on Windows (only). Models fill available VRAM first, with overflow read in place from reserved system RAM. Models you switch away from can stay ready in RAM for faster switching back. Memory-profile, preload and pinning controls do not apply to these machines and will be hidden.
+
+- **Direct Checkpoint Reads (Experimental)**: a new **Windows** option in **Configuration > RAM/VRAM Management** can speed up loading weights into reserved RAM or VRAM without keeping a second copy in the Windows file cache. This is only relevant if you have a **fast NVMe SSD (with at least 4GB / s reads)** With Memory Profiles 2 and 4, loading overlaps the first denoising step instead of pinning the whole model beforehand. **Auto** measures each drive and enables direct reads only where they are clearly faster. 
+
+- **Qwen 3.8 Flash**: power Deepy Prime with the best version of Qwen. It runs on most PCs, but is much faster on systems with **96 GB of RAM or more**.
+
+- **Showrunner Fixes**: approved takes stay selected when Showrunner creates an unrequested alternative. Changing a shot's action, camera or cast now flags an outdated prompt; **Fix…** rewrites it before rendering, while **Render again** uses the prompt as written.
+
+## 27th of November 2026: WanGP v20.30 - Just for the Challenge ...
+
+- **MAGI-2 Preview**: while waiting for the full MAGI-2 model enjoy the largest open-source video-generation contender: **114B parameters**, a **70 GB NVFP4 transformer file**! Bow before the power of MMGP: MAGI-2 runs at full speed with only **8 GB of VRAM** ... if you have **96 GB of RAM**. But full speed doesn't mean fast: **100 steps**, with neither CFG nor step distillation.
+
+  This model uses a two-stage process: first generate a **10-second preview with sound** at around **896×512, 12.5 fps**, then refine it to **1080p, 25 fps**. Use the separate **Preview** and **Refiner** models, or the **1080p** model to run both stages automatically.
+
+- **Inkling 2 Mini for 10–12 GB of VRAM**: another brain for Deepy Prime less smart, but should be faster on GPUs with less VRAM. Choose the new **GSQ-RCO Q2_K_XL** version under Deepy's **LLM Version**.
+
+- **Kandinsky Image Upscaler**: a very good image upsampler, with **×2 and ×4** scaling and adjustable **Creativity**. The video upsampler was slow and produced poor results, so it didn't make it into this release.
+
+- **LingBot-Map 2**: reconstruct a coloured **3D scene and camera path** from photos or video with only **2 GB of VRAM**. Supply at least **eight overlapping views of a static scene**.
+
+- **H3 Refiner**: the new **Self Refiner** in **Quality** can improve composition and motion and reduce flicker by refining selected steps. Automatic mode adds about **50–80% to denoising time**. Requires **Euler** and **No Skipping**; lower **Strength** for gentler changes on few-step models.
+
+- **ABot-World**: **Iris 5B** turns a start image and scene description into an interactive world. **Walk, look around, jump, sprint or crouch** with keyboard controls, and introduce events through text. Optional character views help preserve your character's identity. Save your world and resume exploring it later.
+
+  For **Optional character views**, upload up to **five separate images of the same character and outfit**, in this order: **head close-up** (front-facing, shoulders up, whole head visible), then **full-body front, left, right and back views**. You can stop after any view, but don't skip positions. Square crops work best; any background is fine. The character should already appear in the **start image**, at the intended position and camera angle.
+
+## 26th of November 2026: WanGP v20.21 - No Time to Wait for a Gen
 
 - **Faster WanGP Startup**: WanGP should be twice as fast to launch
 
@@ -98,6 +199,12 @@ WanGP is a one-stop super app for open source generative models: create videos, 
 
 - **Qwen3.8 27B - Bonsai 2.5**: the smallest Qwen 3.8 used by Deepy Prime has been upgraded and now is much smarter while still being able to run with only 8GB of VRAM
 
+- **SparseGP**: the new kernel repository replaces SpargeAttn and will bring together all optimized cuda and hip kernels used by WanGP, including **SpargeAttn** and **Sol3**.
+
+- **Sol3**: improved quality and support for every model, with a **10-20% speedup** and potentially even larger gains at very high resolutions or with longer videos. Install **SparseGP** to use the optimized CUDA kernels.
+
+- **Ming Image 0.2**: claims to be the new best image generator, with support for both plain-language prompts and structured **JSON prompts**. Use the **Prompt Helper** or **Prompt Enhancer** to build your JSON prompts.
+ 
 ## 22nd of November 2026: WanGP v20.12 - To the Extreme… and a Little Further
 
 - **pi-H3 with optional DWD**: new H3 FL2VA variant **2 or 4 steps**, that claims to be the fastest. **pi-H3 DWD** draws the frames in its last step, so it is **Decoding Without a Decoder**. Choose 2 steps for quick experiments and 4 for more detail. The new **pi-H3 FL2VA 2 Steps / 4 Steps** accelerator profiles bring the same step counts to standard and Pruned FL2VA models while keeping the regular video decoder.
@@ -121,7 +228,7 @@ WanGP is a one-stop super app for open source generative models: create videos, 
 
 - **Even Less VRAM, Again!** Thought VRAM usage couldn't get any lower? The new **Smart Inputs Chunker**, which replaces the Attention Head Splitter, lets you generate **15 seconds of H3 video at 1080p with only 8 GB of VRAM!** Best of all, generation takes in the worst case **1-2% longer**. Find it in *Configuration > Performance > Smart Inputs Chunker* and choose **Auto** to use chunking only when VRAM would otherwise run short.
 
-- **VAE RAM/VRAM Reduction**: GPUs with limited VRAM just got a free quality upgrade. VAE decoders can now use much larger tiles within the same memory budget, improving output quality. WanGP automatically picks the largest tiles that fit, or skips tiling when the whole frame fits. Choose **Auto** in *Configuration > VRAM Management > VAE Tiling*, or set a fixed share of VRAM. As a bonus, some VAE decoders, including LTX-2.x, get an **extra 10-20% speedup**. You will need to install new *WGPKernels 1.5.0*.
+- **VAE RAM/VRAM Reduction**: GPUs with limited VRAM just got a free quality upgrade. VAE decoders can now use much larger tiles within the same memory budget, improving output quality. WanGP automatically picks the largest tiles that fit, or skips tiling when the whole frame fits. Choose **Auto** in *Configuration > VRAM Management > VAE Tiling*, or set a fixed share of VRAM. As a bonus, some VAE decoders, including LTX-2.x, get an **extra 10-20% speedup**. Install *WGPKernels 1.5.1* using the [installation guide](docs/INSTALLATION.md#wgpkernels-installation).
 
 - **Infinite Sliding Windows**: Low on RAM? Say goodbye to the **3,000-frame limit**! Keep extending your video - forever and ever - while **RAM usage stays steady** as the video grows. Each new window is appended without re-encoding the earlier ones. 
 

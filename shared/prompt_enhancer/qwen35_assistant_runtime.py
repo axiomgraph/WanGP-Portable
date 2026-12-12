@@ -1,6 +1,7 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -12,6 +13,8 @@ from typing import Any
 from uuid import uuid4
 
 import torch
+from mmgp import pinned, transfer
+from tqdm import tqdm
 
 from shared.llm_engines.lmgp import SamplingParams
 from shared.llm_engines.lmgp.engine.block_manager import BlockManager
@@ -51,6 +54,9 @@ The preceding thought reached its budget of {int(budget_tokens)} tokens. Continu
 
 
 ASSISTANT_THOUGHT_BUDGET_UPDATE = assistant_thought_budget_update(ASSISTANT_THOUGHT_BUDGET_TOKENS)
+ASSISTANT_THOUGHT_REPETITION_UPDATE = """<wangp_runtime_update>
+The preceding thought kept repeating the same text and was stopped. Do not write it again: answer, call a tool, or start a fresh thought only if needed.
+</wangp_runtime_update>"""
 
 
 def assistant_action_budget_tokens(context_window_tokens: int) -> int:
@@ -279,6 +285,7 @@ def _normalize_tool_call_dict(parsed: dict[str, Any]) -> dict[str, Any] | None:
     return {"name": name, "arguments": arguments}
 
 
+RUNAWAY_PHASE_WORDS = {"thought": "reasoning", "statement": "answer", "tool": "tool call"}
 RUNAWAY_MIN_REPEATS, RUNAWAY_MIN_CHARS, RUNAWAY_MAX_PERIOD = 40, 3000, 400  # a tool call ending in this much of one fragment has stopped progressing
 
 
@@ -496,6 +503,34 @@ def has_complete_tool_call(raw_text: str, allow_untagged: bool = True) -> bool:
     # Untagged calls count only in the answer, never inside reasoning.
     _thinking_text, answer_text = qwen35_text._split_generated_text(text)
     return _extract_inline_tool_call(answer_text)[0] is not None
+
+
+def prefill_suffix_chunk(llm, seq: Sequence, chunk: list[int], processed: int, *, speculative: bool) -> None:
+    """Append known tokens to a live sequence and bring its decoding caches to the new end."""
+    old_num_tokens = seq.num_tokens
+    blocks = llm.scheduler.block_manager
+    seq.token_ids.extend(chunk)
+    seq.last_token = seq.token_ids[-1]
+    seq.num_tokens = len(seq.token_ids)
+    if not blocks.can_prompt_append(seq, old_num_tokens):
+        del seq.token_ids[old_num_tokens:]
+        seq.num_tokens = old_num_tokens
+        seq.last_token = seq.token_ids[-1] if seq.token_ids else 0
+        seq.num_cached_tokens = min(seq.num_cached_tokens, old_num_tokens)
+        raise RuntimeError("Assistant chunk prefill exceeded the available KV cache blocks.")
+    blocks.begin_prompt_append(seq, old_num_tokens)
+    if speculative:
+        seq.num_cached_tokens = old_num_tokens
+        llm.model_runner.call("prefill_mtp_suffix", [seq], old_num_tokens)
+    elif seq.num_tokens - 1 > processed:
+        full_token_ids = seq.token_ids
+        seq.num_cached_tokens, seq.num_tokens, seq.token_ids = processed, len(full_token_ids) - 1, full_token_ids[:-1]
+        try:
+            llm.model_runner.call("prefill_only", [seq])
+        finally:
+            seq.num_tokens, seq.token_ids = len(full_token_ids), full_token_ids
+    blocks.finalize_prompt_append(seq, old_num_tokens)
+    seq.num_cached_tokens = seq.num_tokens if speculative else seq.num_tokens - 1
 
 
 class Qwen35AssistantRuntime:
@@ -853,6 +888,7 @@ class Qwen35AssistantRuntime:
             f"tokens_per_pass={tokens_per_pass:.3f} sequence={current['sequence_tokens']} "
             f"mtp_cache={current['mtp_cache_tokens']} sync_delta={current['sync_delta']:+d} "
             f"pending={current['pending']} draft={current['draft']} pass_ms={current['pass_ms']} long_chain_rate={current['long_chain_rate']}"
+            + (f" copied={current['lookup_accepted'] - baseline.get('lookup_accepted', 0)}/{current['lookup_drafted'] - baseline.get('lookup_drafted', 0)} in {current['lookup_windows'] - baseline.get('lookup_windows', 0)} windows" if "lookup_windows" in current else "")
         )
         return current
 
@@ -946,16 +982,25 @@ class Qwen35AssistantRuntime:
         sources = [tensor.detach().as_subclass(torch.Tensor) for module in self._get_linear_state_modules() for tensor in (module.conv_state_buffer, module.recurrent_state_buffer)]
         if not sources:
             return []
-        stream = torch.cuda.current_stream(sources[0].device) if sources[0].is_cuda else None
-        saved = [torch.empty_like(source, device="cpu", pin_memory=stream is not None) for source in sources]
-        try:
+        # in ordinary RAM: a snapshot may be kept for long (rewind points, conversations kept in RAM), and freed locked blocks of pin_memory would stay
+        # locked outside MMGP's budget; the GPU copies go through the model's reusable locked staging (MMGP's "lm" budget), pageable RAM if refused
+        saved = [torch.empty(source.shape, dtype=source.dtype, device="cpu") for source in sources]
+        staging = None
+        if sources[0].is_cuda:
+            if getattr(self.model, "_linear_state_staging", None) is None:
+                self.model._linear_state_staging = pinned.Buffer("lm")
+            starts = list(itertools.accumulate((-(-source.numel() * source.element_size() // 256) * 256 for source in sources), initial=0))
+            staging = self.model._linear_state_staging.get(starts[-1])
+        if staging is None:
             for target, source in zip(saved, sources):
-                target.copy_(source, non_blocking=stream is not None)
-        finally:
-            # Pinned destinations plus same-stream ordering: finish every transfer before
-            # a caller can read the snapshot, mutate the source, or release the runtime.
-            if stream is not None:
-                stream.synchronize()
+                transfer.ram_copy_(target, source)  # (on this thread alone for a state in RAM: PyTorch's CPU threads spin after a copy)
+        else:
+            views = [staging[start:start + source.numel() * source.element_size()].view(source.dtype).view(source.shape) for start, source in zip(starts, sources)]
+            for view, source in zip(views, sources):
+                view.copy_(source, non_blocking=True) if source.is_cuda else transfer.ram_copy_(view, source)  # (a state in RAM: on this thread alone)
+            torch.cuda.current_stream(sources[0].device).synchronize()  # every transfer done before the snapshot is read or the source changes
+            for target, view in zip(saved, views):
+                transfer.ram_copy_(target, view)
         return [{"conv": saved[index], "recurrent": saved[index + 1]} for index in range(0, len(saved), 2)]
 
     def _get_live_llm(self):
@@ -1129,11 +1174,11 @@ class Qwen35AssistantRuntime:
 
     def _chunk_prefill_suffix(self, seq: Sequence, token_ids: list[int], chunk_tokens: int | None = None, processed_tokens: int | None = None) -> Sequence:
         suffix = [int(token_id) for token_id in list(token_ids or [])]
-        chunk_tokens = chunk_tokens or self._prefill_chunk_tokens(len(suffix))
         if suffix and seq.token_ids and suffix[0] == int(seq.token_ids[-1]) == self._single_token_id(self.chat_format.turn_end):
             suffix = suffix[1:]  # a response that sampled its own end of turn (after parallel tool calls) keeps it once, as the chat format writes it
         if len(suffix) == 0:
             return seq
+        chunk_tokens = chunk_tokens or self._prefill_chunk_tokens(len(suffix))
         target_tokens = len(seq.token_ids) + len(suffix)
         if self.context_progress is not None and processed_tokens is None:
             self.context_progress(len(seq.token_ids), target_tokens)
@@ -1156,30 +1201,8 @@ class Qwen35AssistantRuntime:
                 chunk_started_at = time.perf_counter()
                 chunk = suffix[chunk_start : chunk_start + chunk_tokens]
                 self._read_ahead(suffix, chunk_start + chunk_tokens, chunk_start + 2 * chunk_tokens)
-                old_num_tokens = int(seq.num_tokens)
-                seq.token_ids.extend(chunk)
-                seq.last_token = int(seq.token_ids[-1])
-                seq.num_tokens = len(seq.token_ids)
-                if not llm.scheduler.block_manager.can_prompt_append(seq, old_num_tokens):
-                    del seq.token_ids[old_num_tokens:]
-                    seq.num_tokens = old_num_tokens
-                    seq.last_token = int(seq.token_ids[-1]) if seq.token_ids else 0
-                    seq.num_cached_tokens = min(int(getattr(seq, "num_cached_tokens", old_num_tokens) or 0), old_num_tokens)
-                    raise RuntimeError("Assistant chunk prefill exceeded the available KV cache blocks.")
-                llm.scheduler.block_manager.begin_prompt_append(seq, old_num_tokens)
-                if speculative:
-                    seq.num_cached_tokens = old_num_tokens
-                    llm.model_runner.call("prefill_mtp_suffix", [seq], old_num_tokens)
-                elif seq.num_tokens - 1 > processed:
-                    full_token_ids = seq.token_ids
-                    seq.num_cached_tokens, seq.num_tokens, seq.token_ids = processed, len(full_token_ids) - 1, full_token_ids[:-1]
-                    try:
-                        llm.model_runner.call("prefill_only", [seq])
-                    finally:
-                        seq.num_tokens, seq.token_ids = len(full_token_ids), full_token_ids
-                llm.scheduler.block_manager.finalize_prompt_append(seq, old_num_tokens)
+                prefill_suffix_chunk(llm, seq, chunk, processed, speculative=speculative)
                 processed = seq.num_tokens - 1
-                seq.num_cached_tokens = seq.num_tokens if speculative else processed
                 self._log(
                     f"Chunk-prefilled assistant suffix chunk {chunk_index}/{total_chunks} "
                     f"with {len(chunk)} tokens in {time.perf_counter() - chunk_started_at:.3f}s (context={int(seq.num_tokens)})."
@@ -1629,9 +1652,20 @@ class Qwen35AssistantRuntime:
                     stop_reason = "thought_start"
             if stop_reason is None and any(int(token_id) in stop_token_ids for token_id in sampled_tokens):
                 stop_reason = "tool_call" if action.phase == "tool" else "stop_token"
-            if stop_reason is None and boundary_candidate and action.phase == "tool" and action.generated_tokens - runaway_checked >= 128:
+            if stop_reason is None and action.generated_tokens - runaway_checked >= 128:  # every phase: an answer or a thought can loop too
                 runaway_checked = action.generated_tokens
-                stop_reason = "tool_repetition" if repeated_tail(raw_text) else None
+                if not (boundary_candidate or stream_due):
+                    raw_text = self.decode_completion(seq)
+                if repeated := repeated_tail(raw_text):  # said in the console, for the user's report: a model or a state that gives such text is a fault to find
+                    model_file = os.path.basename(str(getattr(self.model, "_prompt_enhancer_vllm_model_path", "") or "")) or type(self.model).__name__
+                    tqdm.write(f"[Deepy] The {RUNAWAY_PHASE_WORDS[action.phase]} kept repeating {ascii(repeated[0][-60:])} ({repeated[1]} times, {action.generated_tokens} tokens) and was stopped. Model: {model_file}. Please report this line with your WanGP version.")
+                if repeated and action.phase == "tool":
+                    stop_reason = "tool_repetition"
+                elif repeated and action.phase == "thought":
+                    self._append_action_suffix(f"\n{ASSISTANT_THOUGHT_REPETITION_UPDATE}\n</think>")
+                    return finish("thought_repetition")
+                elif repeated:  # the answer is shown and kept with one copy of what it repeated; the context is rendered again from it
+                    return finish("statement_repetition", last_token_id, raw_text[:len(raw_text) - (repeated[1] - 1) * len(repeated[0])])
             parse_seconds = time.perf_counter() - parse_started if decode_telemetry is not None else 0.0
             self._update_decode_telemetry(decode_telemetry, seq, emitted_tokens, runner_seconds, scheduler_seconds, postprocess_seconds, decode_seconds, parse_seconds, stream_seconds, stream_emitter is not None, stream_callback_called)
             if stop_reason is not None:

@@ -18,6 +18,8 @@ from shared.utils.frame_scheduler import normalize_overlap
 from shared.utils.generation_overrides import get_override, set_override
 
 from .excerpts import H3_AUDIO_EXCERPTS_SETTING, H3_EXCERPT_SETTINGS, H3_VIDEO_EXCERPTS_SETTING, parse_excerpts, reference_video_frame_limit
+from .reference_compression import (H3_REFERENCE_COMPRESSION, H3_REFERENCE_COMPRESSION_SETTING, H3_REFERENCE_LORA_FILE, H3_REFERENCE_LORA_KEY,
+                                    reference_compression_drop)
 from .constants import (H3_AUDIO_REFINEMENT_SETTING, H3_CONTROL_LATENT_CONTINUATION, H3_MASK_MODE_DEFAULT, H3_MASK_MODE_GROUPED_ROWS,
                         H3_MASK_MODE_SHARED_TIMESTEP, H3_MASK_MODE_SETTING, H3_PHASE_2_NOISE_LEVEL_START_DEFAULT, H3_REGENERATE_LORA,
                         H3_VEDA_FULL_LAYERS_CHOICES, H3_VEDA_FULL_LAYERS_SETTING, h3_grouped_masking_enabled, h3_veda_full_layers)
@@ -31,9 +33,10 @@ from .p_h3_image import (P_H3_IMAGE_ARCHITECTURE, P_H3_IMAGE_FOLDER, P_H3_IMAGE_
 from .h3_image import (H3_IMAGE_ARCHITECTURE, H3_IMAGE_ARCHITECTURES, H3_IMAGE_FAMILY, H3_IMAGE_FOLDER, H3_IMAGE_MAX_IMAGES, H3_IMAGE_MODEL,
                        H3_IMAGE_PRUNED_ARCHITECTURE, H3_IMAGE_STEPS, H3_IMAGE_VAE_FILE, query_h3_image_def)
 from .hyperflow import HYPERFLOW_DEFAULT_STEPS, HYPERFLOW_STEPS, HYPERFLOW_VIDEO_SHIFT
-from .pdd import PDD_BLOCK_SIZE, PDD_NUM_STEPS
+from .constants import PDD_BLOCK_SIZE, PDD_NUM_STEPS
 from .pika import PIKA_SOLVER, PIKA_STEPS, PIKA_VIDEO_SHIFT
 from .dmad import DMAD_SOLVER, LCM_SOLVER
+from .mockup import MOCKUP_GUIDE, mockup_task
 from .ptd import PTD_FOLDER, PTD_HEAD_FILE, PTD_INFOS, PTD_DEEPY_INFOS
 from .vae_upsampler import X2_VAE_DESCRIPTION, X2_VAE_FILE, X2_VAE_INT8_FILE, X2_VAE_METHOD, X2_VAE_VALUE, query_x2_vae_files
 from .viggle import (VIGGLE_ARCHITECTURE, VIGGLE_ASSET_FOLDER, VIGGLE_INFOS, VIGGLE_PROMPT_FILE, VIGGLE_REMAKE_ARCHITECTURE, VIGGLE_REMAKE_DEEPY_INFOS, VIGGLE_REMAKE_DEEPY_PROMPT_INFOS,
@@ -134,6 +137,8 @@ DISTILLED_TEXT_ENCODER_CONFIG = {
 }
 FL2VA_ARCHITECTURE = "minimax_h3_fl2va"
 FL2VA_PRUNED_ARCHITECTURE = "minimax_h3_fl2va_pruned"
+H3_WORLD_FAMILY = "minimax_h3_world"  # the UI family of the H3 world models (defaults "group"): the World filter lists them apart from the video models
+SOLARWM_ARCHITECTURE = "minimax_h3_solarwm"  # SolarWM-H3 worlds: pruned FL2VA with SolarWM's camera and memory adapters merged (models/minimax_h3/solarwm.py)
 REF2VA_ARCHITECTURE = "minimax_h3_ref2va"
 REF2VA_PRUNED_ARCHITECTURE = "minimax_h3_ref2va_pruned"
 TTS_REF2VA_PRUNED_ARCHITECTURE = "minimax_h3_tts_ref2va_pruned"
@@ -373,6 +378,16 @@ H3_STANDARD_SAMPLER_INFOS = """
 - **Ralston 2S:** in **Sampler Solver / Scheduler**, select **Ralston 2S** to use the anchored deterministic second-order Runge-Kutta sampler. It evaluates H3 at the start and two-thirds point of every interval, anchors the second prediction to the interval start, then combines both predictions with Ralston's `1/4, 3/4` weights. This can reduce numerical integration error and may improve fine-detail retention, motion stability, and audio/video coherence. Perceptual improvements are prompt-dependent and are not guaranteed. Its second prediction depends on the first, so they cannot run in parallel: Ralston performs two full transformer predictions per step and sampling is approximately **2x slower** than Euler or RES Multistep at the same step count. Spectrum Feature Forecasting is unsupported with Ralston 2S.
 """
 
+H3_SELF_REFINER_INFOS = """
+### Self Refiner
+
+In **Quality**, **Self Refiner** predicts some steps again from a re-noised copy of their own prediction and keeps the regions where the predictions disagree, which can steady layout and motion and remove flicker. With no rules it is automatic: it picks the steps whose noise level is where layout and motion settle, with 3 predictions on the noisiest of them and 2 on the next ones (steps 2-5 and 6-10 of 20, or steps 1 and 2 of a 4-step accelerated generation), for about 1.5x to 1.8x the denoising time, and records the plan it used with the output. Rules replace the automatic plan: each gives a range of steps (counted from 0) and the number of predictions per step (**Iterations**: 1 adds nothing, 3 costs two extra predictions per step). **Strength** below 1 keeps part of the previous noise, for gentler changes. **Uncertainty Threshold** leaves regions alone once successive predictions agree within it (0 refines everything). Two-phase generations refine phase 1. The Self Refiner requires the Euler sampler and No Skipping. On few-step accelerated models each extra prediction is closer to a new sample than to a correction: a Strength below 1 or an Uncertainty Threshold keeps more of the first one.
+"""
+SELF_REFINER_DEEPY_INFOS = (" Self Refiner (Euler only, No Skipping): `self_refiner_setting` 1 or 2 (uncertainty norm) enables it. An empty `self_refiner_plan` is"
+                            " automatic: steps chosen from the schedule's noise levels (about 1.5-1.8x the denoising time), recorded with the output; otherwise"
+                            " `start-end:predictions[@strength]` rules on 0-based steps, a second plan after `;` for phase 2 (not with phase 2 tiling)."
+                            " `self_refiner_f_uncertainty` > 0 keeps regions once predictions agree.")
+
 PIKA_INFOS = """
 
 ### Pika H3 Flex
@@ -419,8 +434,24 @@ When enabled, the refinement uses 6 extra steps at 0.5 denoising strength.
 The extra phase uses the text prompt and the locked final video only. Reference images, reference video or audio, Control Video, and selected LoRAs are not injected again. Each extra step still processes the full-resolution packed sequence so that audio can attend to the video; the video output of those steps is discarded. FL2VA hides this option when an input soundtrack controls the result, and PDD variants do not offer it because their denoising schedule is fixed to 8 steps.
 """
 
+H3_REFERENCE_COMPRESSION_INFOS = """
+### Compress Control Video and Reference Frames
+
+Each step costs more as reference frames and control videos are added. **Compress Control Video and Reference Frames** leaves out the parts of them that carry little information (still backgrounds, flat areas, content that repeats from frame to frame) and keeps what moves or holds detail, so the generation runs up to about twice as fast.
+
+- **Off:** every reference frame and control video is read whole.
+- **On:** recommended with several reference frames or a control video. Reference frames lose their flat areas, each control video about 70% of its content.
+- **Strong:** each control video keeps about a tenth of its content. For calm footage and effect clips; fast camera moves and busy scenes may lose detail.
+
+The option appears when reference frames or a control video are supplied, for video generation. Step Skipping must be set to No Skipping. A dedicated file is downloaded the first time it is used.
+"""
+
+H3_REFERENCE_COMPRESSION_DEEPY_INFOS = (" `custom_settings." + H3_REFERENCE_COMPRESSION_SETTING + "`: `off` (default), `on` or `strong`: leaves the static and flat parts of reference frames and control videos out of the "
+                                        "model's input for up to about twice faster steps when `image_refs` or a `video_guide` reference / control video are supplied (`strong`: control videos keep about a tenth, for calm footage and effects). "
+                                        "Needs skip_steps_cache_type=''.")
+
 H3_COMMON_RUNTIME_INFOS = """
-- **Sol-Attn:** in **Advanced Mode > Configs > Override Attention Mode**, select **sol**. The **Start Tau** slider then appears below the attention selector and shows that End Tau is fixed at `0.8`. H3 defaults to `1.3`; this value is used on the first denoising step and decreases linearly to `0.8` on the final step. Use `1.0` for the Sol-Attn paper starting value, increase it to route more attention blocks through the approximate path for greater speed, or lower it for denser attention and higher fidelity. It uses sparse attention only on large visual sequences and requires BF16, Triton 3.6 or newer, and a CUDA NVIDIA GPU using SM86, SM89, SM90, SM100, SM120, or SM121 (such as RTX 30/40/50-series, H100/H200, B100/B200, or DGX Spark); the dropdown reports whether it is available on the current system.
+- **Sol3:** in **Advanced Mode > Configs > Override Attention Mode**, or **Configuration > Performance > Attention Type**, select **Sol3**. It computes part of the attention exactly and approximates the rest, which speeds up large videos. **Sol3 Tau** (default `0.8`) sets the balance: a higher value keeps fewer full blocks and is faster, a lower one is more faithful. The same seed can give a visibly different result from other attention modes. The dropdown shows availability on the current GPU.
 """
 
 H3_TEXT_ENCODER_INFOS = """Choose how much system RAM to use for interpreting prompts.
@@ -524,7 +555,7 @@ HYPERFLOW_DEEPY_INFOS = (" HyperFlow H3 Flash (Video Rebirth's compressed few-st
                          "at `0;1`; phase 2 keeps the phase-1 draft as its only reference video (faces, lip sync, text and layout follow it). A step is slightly faster than Pruned: 6 steps take about a third "
                          "less denoising time than 8-step PDD, 4 steps about half; 15 GB checkpoint. LoRAs for the matching base model apply partially (removed "
                          "blocks skipped, timestep part approximated); never add accelerator LoRAs.")
-H3_RUNTIME_INFOS = H3_PHASE_INFOS + H3_PHASE_ACCELERATOR_INFOS + H3_AUDIO_REFINEMENT_INFOS + H3_SPEED_INFOS + H3_STANDARD_SAMPLER_INFOS + H3_COMMON_RUNTIME_INFOS
+H3_RUNTIME_INFOS = H3_PHASE_INFOS + H3_PHASE_ACCELERATOR_INFOS + H3_AUDIO_REFINEMENT_INFOS + H3_SPEED_INFOS + H3_STANDARD_SAMPLER_INFOS + H3_SELF_REFINER_INFOS + H3_COMMON_RUNTIME_INFOS
 H3_HYPERFLOW_RUNTIME_INFOS = HYPERFLOW_INFOS.rstrip("\n") + H3_COMMON_RUNTIME_INFOS
 H3_PDD_RUNTIME_INFOS = PDD_INFOS + H3_SPEED_INFOS + H3_COMMON_RUNTIME_INFOS
 DWD_INFOS = """
@@ -533,14 +564,32 @@ DWD_INFOS = """
 This model generates a video in a fixed, very small number of steps, and its last step draws the frames directly instead of handing a latent to the Video VAE: no separate video decoding phase follows.
 
 - **Steps, sampler and schedule are fixed:** the number of steps shown, the Euler sampler and the model's own schedule. There is no guidance pass, second phase, step skipping or custom sigmas.
-- **Video VAE choice:** it only encodes the start and end images. The VAE upsampler is not available, since the frames do not come from the VAE.
+- **pi-H3 Release:** **1.5** (default) stays closer to the start image over the video and flickers a little less, but expects a detailed prompt in the H3 format: short or loosely written prompts can come out worse than with **1.0**. Choose **1.0** for those prompts, or to reproduce earlier videos. Both take the same time; changing it reloads the model.
+- **Video VAE:** there is no choice to make, since it only encodes the start and end images. The VAE upsampler is not available either: the frames do not come from the VAE.
 - **LoRAs:** LoRAs made for H3 FL2VA can be added; they act on the denoising, not on how the frames are drawn. Lower their multipliers if the result degrades.
 - **Limits:** the frames are drawn from a state that is still slightly noisy, so fine texture can differ from a VAE decode of the same generation; its authors mark this variant as experimental. For the same speed with the regular VAE decode, use the **pi-H3** accelerator profiles of the FL2VA models.
 """
 H3_DWD_RUNTIME_INFOS = DWD_INFOS + H3_SPEED_INFOS + H3_COMMON_RUNTIME_INFOS
 DWD_DEEPY_INFOS = (" pi-H3 DWD: exactly {steps} inference steps, sample_solver=euler, flow_shift=12, guidance_phases=1, guidance_scale=1, custom_sigmas='', "
                    "skip_steps_cache_type='' (all forced). The last step predicts the frames itself: no VAE decode, no VAE upsampling, no audio refinement. "
-                   "Its built-in LoRA loads automatically; H3 FL2VA LoRAs can be added.")
+                   "Its built-in LoRA loads automatically; H3 FL2VA LoRAs can be added. pi-H3 1.5 by default: write a detailed prompt in the H3 format; "
+                   "for a short prompt `config`=',1_0' loads pi-H3 1.0.")
+PI_H3_RELEASE_INFOS = """Choose the pi-H3 release that generates the video. Both take the same steps and time.
+
+- **1.5 (default):** stays closer to the start image over the video and flickers a little less. It needs a detailed prompt in the H3 format.
+- **1.0:** more tolerant of short or loosely written prompts, and reproduces videos made with it.
+
+Changing the release reloads the model. Only the selected release is downloaded.
+"""
+
+
+def _pi_h3_1_0_config(steps):
+    """pi-H3 DWD 1.0 as a loading config: its module (the retrained blocks and the pixel head) and its LoRA."""
+    prefix = f"minimax_h3_fl2va_pi_{steps}step_dwd"
+    return {"name": "1.0", "modules": [[build_hf_url(REPO_ID, f"{prefix}_bf16.safetensors"), build_hf_url(REPO_ID, f"{prefix}_int8_convrot.safetensors")]],
+            "preload_URLs": [build_hf_url(REPO_ID, "loras", f"{prefix}_lora_bf16.safetensors") + "|%lora_dir"]}
+
+
 H3_FASTH3_RUNTIME_INFOS = FASTH3_INFOS + H3_SPEED_INFOS + H3_COMMON_RUNTIME_INFOS
 
 PRUNED_INFOS = """
@@ -632,16 +681,7 @@ def _get_audio_generator_model_def(model_def):
         "skip_steps_multiplier_choices": FIRST_BLOCK_CACHE_STRENGTHS,
         "skip_steps_multiplier_label": "First Block Cache Threshold",
         "first_block_cache_thresholds": FIRST_BLOCK_CACHE_THRESHOLDS,
-        "custom_attention_modes": {
-            "sol": {"label": "Sol sparse attention, requires Triton and RTX 30xx or newer", "supports_sparsity": True},
-        },
         "default_attention_modes_supported": True,
-        "attention_sparsity": {
-            "label": "Start Tau (higher = more sparse/faster; lower = more faithful; End Tau = 0.8)",
-            "start": 0.0,
-            "end": 4.0,
-            "inc": 0.05,
-        },
         "sample_solvers": [("Euler", "euler"), ("RES Multistep", "res_multistep"), ("Ralston 2S (~2x slower)", "ralston_2s")],
         "infos": H3_AUDIO_GENERATOR_INFOS + H3_SPEED_INFOS + H3_STANDARD_SAMPLER_INFOS + H3_COMMON_RUNTIME_INFOS + PRUNED_INFOS,
         "prompt_infos": (H3_DIALOGUE_PROMPT_INFOS if H3_DIALOGUE_GENERATION else "") + REF2VA_PROMPT_INFOS,
@@ -681,10 +721,68 @@ def _get_audio_generator_model_def(model_def):
     }
 
 
+def _with_self_refiner(result):
+    result.update(self_refiner=True, self_refiner_max_plans=2, infos=result["infos"] + H3_SELF_REFINER_INFOS, deepy_infos=result["deepy_infos"] + SELF_REFINER_DEEPY_INFOS)
+    return result
+
+
+def _refiner_phase_1_sigmas(base_model_type, model_def, inputs):
+    """The sigma each phase-1 step starts from, as the pipeline builds it (None when the custom sigmas do not parse: WanGP reports them)."""
+    steps = int(inputs["num_inference_steps"])
+    custom = (inputs["custom_sigmas"] or "").split(";")[0].strip() if model_def.get("custom_sigmas", False) else ""
+    if custom:
+        try:
+            return [float(value) for value in custom.split(",") if value.strip()]
+        except ValueError:
+            return None
+    if model_def.get("dwd", 0):
+        from .dwd import pi_h3_sigmas
+        return pi_h3_sigmas(steps)
+    if base_model_type in H3_IMAGE_ARCHITECTURES:
+        from .h3_image import h3_image_sigmas
+        return h3_image_sigmas(steps)
+    if base_model_type == P_H3_IMAGE_ARCHITECTURE:
+        from .p_h3_image import p_h3_image_sigmas
+        return p_h3_image_sigmas(steps)
+    if base_model_type == VIGGLE_REMAKE_ARCHITECTURE:
+        from .viggle import VIGGLE_REMAKE_SIGMAS
+        return VIGGLE_REMAKE_SIGMAS[model_def.get("viggle_remake_mode", "swap")]
+    if model_def.get("hyperflow", False):
+        from .hyperflow import video_sigmas
+        return video_sigmas(steps)
+    from shared.utils.self_refiner import shifted_grid_sigmas
+    return shifted_grid_sigmas(steps, FASTH3_VIDEO_SHIFT if model_def.get("fasth3", False) else inputs["flow_shift"])  # FastH3 also scales its grid by its checkpoint's grid_max_t
+
+
+def _validate_self_refiner(base_model_type, model_def, inputs):
+    if not inputs["self_refiner_setting"]:
+        return None
+    if not model_def.get("self_refiner", False):
+        inputs["self_refiner_setting"] = 0
+        return None
+    if inputs["sample_solver"] != "euler":
+        return "The Self Refiner requires the Euler sampler"
+    if inputs["skip_steps_cache_type"]:
+        return "The Self Refiner requires No Skipping"
+    from shared.utils.self_refiner import fill_automatic_plan, normalize_self_refiner_plan
+    if int(inputs["guidance_phases"]) > 1 and "~" in (inputs["video_prompt_type"] or ""):
+        plans = normalize_self_refiner_plan(inputs["self_refiner_plan"], max_plans=2)[0]
+        if len(plans) > 1 and plans[1]:
+            return "The Self Refiner has no phase 2 rules with phase 2 tiling: remove the plan after ';'"
+    sigmas = _refiner_phase_1_sigmas(base_model_type, model_def, inputs)
+    return None if sigmas is None else fill_automatic_plan(inputs, sigmas, max_plans=2)
+
+
+WORLD_UNUSED_KEYS = ("sliding_window_defaults", "guide_custom_choices", "audio_prompt_type_sources", "mask_preprocessing", "video_guide_outpainting",
+                     "video_guide_outpainting_label", "custom_frames_injection", "audio_prompt_choices", "any_audio_prompt", "prompt_enhancer_def",
+                     "prompt_enhancer_button_label", "spoken_line_prompt", "end_frames_always_enabled", "output_audio_is_input_audio", "audio_guide_label",
+                     "audio_guide_window_slicing", "video_length_not_limited_by_audio", "video_guide_label", "one_image_ref_only", "system_configs2")  # what worlds do not use
+
+
 class family_handler:
     @staticmethod
     def query_supported_types():
-        return [FL2VA_ARCHITECTURE, FL2VA_PRUNED_ARCHITECTURE, CONTROL_ARCHITECTURE, CONTROL_PRUNED_ARCHITECTURE,
+        return [FL2VA_ARCHITECTURE, FL2VA_PRUNED_ARCHITECTURE, SOLARWM_ARCHITECTURE, CONTROL_ARCHITECTURE, CONTROL_PRUNED_ARCHITECTURE,
                 REF2VA_ARCHITECTURE, REF2VA_PRUNED_ARCHITECTURE, TTS_REF2VA_PRUNED_ARCHITECTURE, VIGGLE_ARCHITECTURE, VIGGLE_REMAKE_ARCHITECTURE, P_H3_IMAGE_ARCHITECTURE,
                 *H3_IMAGE_ARCHITECTURES]
 
@@ -707,7 +805,7 @@ class family_handler:
 
     @staticmethod
     def query_family_infos():  # the image models are listed in their own "H3" group (defaults "group")
-        return {"minimax_h3": (70, "MiniMax H3"), H3_IMAGE_FAMILY: (1175, "H3")}
+        return {"minimax_h3": (70, "MiniMax H3"), H3_WORLD_FAMILY: (71, "MiniMax H3 Worlds"), H3_IMAGE_FAMILY: (1175, "H3")}
 
     @staticmethod
     def get_rgb_factors(base_model_type):
@@ -731,7 +829,7 @@ class family_handler:
     @staticmethod
     def query_model_def(base_model_type, model_def):
         if base_model_type in H3_IMAGE_ARCHITECTURES:
-            return query_h3_image_def(base_model_type == H3_IMAGE_PRUNED_ARCHITECTURE, {
+            result = query_h3_image_def(base_model_type == H3_IMAGE_PRUNED_ARCHITECTURE, {
                 "text_encoder_folder": TEXT_ENCODER_FOLDER,
                 "text_encoder_URLs": [build_hf_url(REPO_ID, TEXT_ENCODER_FOLDER, filename) for filename in (TEXT_ENCODER_BF16, TEXT_ENCODER_INT8)],
                 "system_configs": {
@@ -745,8 +843,9 @@ class family_handler:
                     "distilled_4b": DISTILLED_TEXT_ENCODER_CONFIG,
                 },
             }, H3_DENOISING_PRIORITY_INFOS)
+            return _with_self_refiner(result)
         if base_model_type == P_H3_IMAGE_ARCHITECTURE:  # phase 2 adds the FL2VA LoRA Accelerator when no accelerator has a phase-2 multiplier
-            return {**query_p_h3_image_def(H3_DENOISING_PRIORITY_INFOS), TURBO_LORA_KEY: build_hf_url(REPO_ID, "loras", TURBO_LORA_FILE)}
+            return _with_self_refiner({**query_p_h3_image_def(H3_DENOISING_PRIORITY_INFOS), TURBO_LORA_KEY: build_hf_url(REPO_ID, "loras", TURBO_LORA_FILE)})
         if base_model_type == VIGGLE_ARCHITECTURE:
             result = family_handler.query_model_def(REF2VA_PRUNED_ARCHITECTURE, model_def)
             result.pop("resolution_budget_tiled", None)
@@ -755,9 +854,9 @@ class family_handler:
                 "spoken_line_prompt": None,  # its prompt is fixed
                 "device_explicit": True,
                 "specialities": [{"name": "character replacement"}, {"name": "motion transfer"}],
-                "infos": VIGGLE_INFOS,
+                "infos": VIGGLE_INFOS + H3_SELF_REFINER_INFOS,
                 "prompt_infos": "Viggle uses a fixed prompt. Prepare the character replacement in the Edited Reference Frame; generation prompt text is ignored.",
-                "deepy_infos": "Viggle combines `video_guide` with one edited frame from that video in `image_refs` (reference mode `I`, Control Video mode `VU`). Edit the character while preserving that frame's pose, props, background, framing and dimensions; any clear source frame works. The video supplies motion/camera, the edited frame supplies appearance. Windows are fixed at 124 frames with 18-frame overlap by default. `audio_prompt_type`: empty = model audio; `A` = `audio_guide`; `K` = control-video soundtrack. Audio conditioning is experimental: use synchronized audio. A full input track is reused; a shorter one allows generated audio afterward.",
+                "deepy_infos": "Viggle combines `video_guide` with one edited frame from that video in `image_refs` (reference mode `I`, Control Video mode `VU`). Edit the character while preserving that frame's pose, props, background, framing and dimensions; any clear source frame works. The video supplies motion/camera, the edited frame supplies appearance. Windows are fixed at 124 frames with 18-frame overlap by default. `audio_prompt_type`: empty = model audio; `A` = `audio_guide`; `K` = control-video soundtrack. Audio conditioning is experimental: use synchronized audio. A full input track is reused; a shorter one allows generated audio afterward." + SELF_REFINER_DEEPY_INFOS,
                 "deepy_prompt_infos": "Express the replacement through the Edited Reference Frame. Viggle uses a fixed built-in prompt; generation text is ignored.",
                 "text_encoder_URLs": [], "text_encoder_folder": None, "system_configs": {},
                 "prompt_enhancer_def": {"selection": [], "labels": {}, "default": ""},
@@ -796,9 +895,9 @@ class family_handler:
                                 if mode == "swap" else
                                 [{"name": "video object and scene editing", "aliases": ["object removal", "background replacement", "weather change"], "description": "Removes, replaces or adds objects and changes setting, weather or light from painted frames, keeping people and motion."}],
                 "video_edit": {"kind": mode, "input": "painted_frames", "pins": True, "max_images": VIGGLE_REMAKE_MAX_PICTURES, "continuation_overlap": VIGGLE_REMAKE_OVERLAP},
-                "infos": VIGGLE_REMAKE_INFOS[mode],
+                "infos": VIGGLE_REMAKE_INFOS[mode] + H3_SELF_REFINER_INFOS,
                 "prompt_infos": VIGGLE_REMAKE_PROMPT_INFOS,
-                "deepy_infos": VIGGLE_REMAKE_DEEPY_INFOS[mode],
+                "deepy_infos": VIGGLE_REMAKE_DEEPY_INFOS[mode] + SELF_REFINER_DEEPY_INFOS,
                 "deepy_prompt_infos": VIGGLE_REMAKE_DEEPY_PROMPT_INFOS,
                 "prompt_enhancer_def": {"selection": ["TI"], "labels": {"TIV": "A Remake Prompt from Text + {image_inputs}"}, "default": ""},  # it cannot see the source video: without the painted frames it invents what they show
                 "text_prompt_enhancer_instructions": VIGGLE_REMAKE_ENHANCER_INSTRUCTIONS[mode],
@@ -826,6 +925,10 @@ class family_handler:
                                               "letters_filter": "AK", "label": "Soundtrack", "show_label": True, "default": "K"},
             })
             return result
+        if base_model_type == SOLARWM_ARCHITECTURE:  # the pruned FL2VA model's definition, turned into a world by the "solarwm" branch
+            result = family_handler.query_model_def(FL2VA_PRUNED_ARCHITECTURE, {**model_def, "solarwm": True})
+            result.update({"solarwm": True, "profiles_dir": [], "preset_profiles_dir": []})  # H3's LoRAs apply, its accelerator profiles and presets do not (fixed 4-step causal sampling)
+            return result
         if base_model_type in CONTROL_ARCHITECTURES:
             pruned = base_model_type == CONTROL_PRUNED_ARCHITECTURE
             result = family_handler.query_model_def(FL2VA_PRUNED_ARCHITECTURE if pruned else FL2VA_ARCHITECTURE, model_def)
@@ -838,8 +941,8 @@ class family_handler:
                                   "description": "Drive motion and structure with a pose, depth, edge, shape or grayscale control video."},
                                  {"name": "video inpainting", "description": "Regenerate a masked area of a video."},
                                  {"name": "video outpainting", "description": "Extend the video canvas using ControlNet's visible-source and border-mask conditioning."}],
-                "infos": CONTROL_INFOS + H3_SPEED_INFOS + H3_STANDARD_SAMPLER_INFOS + PIKA_INFOS + DMAD_INFOS + H3_COMMON_RUNTIME_INFOS + (PRUNED_INFOS if pruned else ""),
-                "deepy_infos": CONTROL_DEEPY_INFOS + PIKA_DEEPY_INFOS + DMAD_DEEPY_INFOS,
+                "infos": CONTROL_INFOS + H3_SPEED_INFOS + H3_STANDARD_SAMPLER_INFOS + H3_SELF_REFINER_INFOS + PIKA_INFOS + DMAD_INFOS + H3_COMMON_RUNTIME_INFOS + (PRUNED_INFOS if pruned else ""),
+                "deepy_infos": CONTROL_DEEPY_INFOS + PIKA_DEEPY_INFOS + DMAD_DEEPY_INFOS + SELF_REFINER_DEEPY_INFOS,
                 "prompt_infos": FL2VA_PROMPT_INFOS, "deepy_prompt_infos": FL2VA_DEEPY_PROMPT_INFOS,
                 "v2i_switch_supported": False, "image_outputs": False,
                 "guidance_max_phases": 1, "lock_guidance_phases": True, "lora_multiplier_phases": 1, "phase_2_spatial_tiling": False, "inference_steps2": False,
@@ -884,7 +987,8 @@ class family_handler:
         result = {
             "dtype": "bf16",
             "device_explicit": True,
-            "cuda_graphs": [] if veda or fasth3 else ["transformer"],
+            # pi-H3 (dwd): 2 to 4 steps, and each prompt of another length records the block graphs again (+1.6 s) against nothing saved per pass (5090, 832x480)
+            "cuda_graphs": [] if veda or fasth3 or dwd else ["transformer"],
             "uint8_guides": _uint8_guides,
             "tiny_vae_architecture": REF2VA_ARCHITECTURE,
             "size": "lighter" if pruned else "large",
@@ -903,6 +1007,8 @@ class family_handler:
             "visible_phases": 0,
             "lora_multiplier_phases": 1 if single_phase else 2,
             "phase_2_spatial_tiling": not single_phase,
+            "self_refiner": not model_def.get("world_outputs", False),  # Predict-and-Perturb on the Euler sampler
+            "self_refiner_max_plans": 2,
             "custom_sigmas": not single_phase and not ptd,
             "resolution_budget": "2048x2048",
             **({"resolution_budget_tiled": "3840x2176"} if not single_phase else {}),
@@ -951,17 +1057,9 @@ class family_handler:
                 "vsa": {"label": "VSA Video Sparse Attention (Triton, NVIDIA SM80+)", "supports_sparsity": False},
             } if fasth3 else {
                 "veda": {"label": "Veda Learned Sparse Attention (Triton, NVIDIA SM80+)", "supports_sparsity": False},
-            } if veda else {
-                "sol": {"label": "Sol sparse attention, requires Triton and RTX 30xx or newer", "supports_sparsity": True},
-            },
+            } if veda else {},
             "default_attention_modes_supported": not (vdn or veda or fasth3),
             "attention": {">=0": "vdn"} if vdn else {">=80": "vsa"} if fasth3 else {">=80": "veda"} if veda else None,
-            "attention_sparsity": {
-                "label": "Start Tau (higher = more sparse/faster; lower = more faithful; End Tau = 0.8)",
-                "start": 0.0,
-                "end": 4.0,
-                "inc": 0.05,
-            },
             "sample_solvers": [("Euler", "euler")] if fixed_schedule else [("Euler", "euler"), ("RES Multistep", "res_multistep"), ("Ralston 2S (~2x slower)", "ralston_2s")] + ([("Pika Re-noise (6 Steps)", PIKA_SOLVER), ("DMAD Re-noise", DMAD_SOLVER)] if pika_supported else []),
             "no_negative_prompt": True,
             "returns_audio": True,
@@ -1040,14 +1138,17 @@ class family_handler:
         }
         if pdd or hyperflow or dwd:
             result["custom_settings"] = result["custom_settings"][:1]
-        if dwd:  # its pixel head replaces the VAE decoders
+        if dwd:  # its pixel head replaces the VAE decoders: the VAE only encodes (the file with the FP16 encoder), the release takes its choice
             del result["vae_upsamplers"]
+            result["video_vae_file"] = VIDEO_VAE_INT8_FILE
+            result["system_configs2"] = {"_name": "pi-H3 Release", "_default_label": "1.5", "_infos": PI_H3_RELEASE_INFOS, "1_0": _pi_h3_1_0_config(dwd)}
         if reference_mode:
             result.update({
                 "sliding_window": True,
                 "video_continuation": True,
                 "deepy_infos": REF2VA_DEEPY_INFOS,
                 "deepy_prompt_infos": REF2VA_DEEPY_PROMPT_INFOS,
+                "mockup_guide": MOCKUP_GUIDE,  # it follows a 3D mock-up clip given as an in-context control video: what one part may hold
                 "sliding_window_defaults": {"window_min": 124, "window_max": 736, "window_step": 17, "window_default": 362,
                                             "overlap_min": 1, "overlap_max": 120, "overlap_step": 17, "overlap_offset": 1, "overlap_default": 18,
                                             "discard_step": 1},
@@ -1121,6 +1222,12 @@ class family_handler:
                 "video_length_not_limited_by_audio": True,
             })
             result["custom_settings"] = result["custom_settings"] + H3_EXCERPT_SETTINGS
+            # not with VDN (its attention does not take a LoRA on a range of rows), nor with FastH3 or the sparse attentions (VEDA, VSA), untested with pruned references
+            if not (vdn or fasth3 or model_def.get("veda", False) or model_def.get("vsa", False)):
+                result["custom_settings"] = result["custom_settings"] + [H3_REFERENCE_COMPRESSION]
+                result[H3_REFERENCE_LORA_KEY] = build_hf_url(REPO_ID, "loras", H3_REFERENCE_LORA_FILE)  # added to the generation's LoRAs when the compression is on
+                result["infos"] += H3_REFERENCE_COMPRESSION_INFOS
+                result["deepy_infos"] += H3_REFERENCE_COMPRESSION_DEEPY_INFOS
         else:
             result.update({
                 "sliding_window": True,
@@ -1179,6 +1286,9 @@ class family_handler:
             result["deepy_infos"] += DWD_DEEPY_INFOS.format(steps=dwd)
         else:
             result["deepy_infos"] += " Two-phase generation uses `num_inference_steps2` (default 3) for final enhancement and `switch_threshold` for its starting noise. LoRA Accelerators before `|` with any nonzero phase-2 multiplier replace the automatic LoRA Accelerator (Lightx2v 4 Steps) together, at their specified multipliers; if all are zero, the automatic one is used. `1;0` means phase 1 only, `1;0.6` sets phase 2 to 0.6, and `1` applies to both phases. LoRAs after `|` keep their multipliers."
+        result["deepy_infos"] += SELF_REFINER_DEEPY_INFOS
+        if fixed_schedule:  # H3_RUNTIME_INFOS carries the section for the others
+            result["infos"] += H3_SELF_REFINER_INFOS
         if vdn:
             result["deepy_infos"] += " VDN loads its acceleration LoRA automatically and defaults to 8 steps."
         if result["custom_sigmas"] and hyperflow:
@@ -1206,13 +1316,18 @@ class family_handler:
         if pika_supported:
             result["infos"] += PIKA_INFOS + DMAD_INFOS
             result["deepy_infos"] += PIKA_DEEPY_INFOS + DMAD_DEEPY_INFOS
+            if model_def.get("architecture", base_model_type) == base_model_type and not model_def.get("world_outputs"):
+                result["profiles_dir"].append("minimax_h3_anyflow2_ref2va" if reference_mode else "minimax_h3_anyflow2_t2va")
+                result["infos"] += "\n\nAnyFlow 2.0 generates video and stereo audio in four steps. Apply its accelerator profile to load the body and four scheduled output heads together."
+                result["deepy_infos"] += " The AnyFlow 2.0 accelerator profile runs four Euler steps, shift 12, one phase and no skipping."
         still_infos = "\n\n**Text to Image:** generate one still image without audio. Video duration, extra frames and Audio Refinement do not apply in this mode."
         still_prompt_infos = "\n\nFor Text to Image, describe one still scene: its subject, composition, lighting and details. A plain-language image prompt is sufficient; speech and soundtrack instructions are unnecessary. The optional Write enhancer offers image prompts from text alone or from text plus the selected images. With an image, specify what to change and what to preserve."
         result["infos"] += still_infos
         result["deepy_infos"] += still_infos + " Set `image_mode` to `1`."
         result["infos"] += "\n\n**MiniMax H3 VAE:** " + X2_VAE_DESCRIPTION
         result["deepy_infos"] += " MiniMax H3 VAE replaces the default VAE and handles decoding and upsampling together. Choose `h3_vae*2` to double the output width and height, `h3_vae*1.5` to enlarge them by half, or `h3_vae*1` to keep the original size."
-        result["deepy_infos"] += " Video VAE configs `lightvae` and `lightvae_int8` select LightVAE's 12-layer decoder with the original H3 encoder; decoding may change detail. `sol_int8` selects Sol-H3-VAE's 24-layer decoder distilled from the full one (whole frames, no tiles): about 4x faster than the full VAE, faster than LightVAE from 720p, much closer to the full VAE than LightVAE; decode VRAM grows with resolution and length (about 4.3 GB for 5 s at 1080p, 1 GB more than `int8_convrot`). VAE upsampling overrides this choice with the X2 decoder."
+        if not dwd:  # no Video VAE choice there
+            result["deepy_infos"] += " Video VAE configs `lightvae` and `lightvae_int8` select LightVAE's 12-layer decoder with the original H3 encoder; decoding may change detail. `sol_int8` selects Sol-H3-VAE's 24-layer decoder distilled from the full one (whole frames, no tiles): about 4x faster than the full VAE, faster than LightVAE from 720p, much closer to the full VAE than LightVAE; decode VRAM grows with resolution and length (about 4.3 GB for 5 s at 1080p, 1 GB more than `int8_convrot`). VAE upsampling overrides this choice with the X2 decoder."
         result["prompt_infos"] += still_prompt_infos
         result["deepy_prompt_infos"] += still_prompt_infos
         if ptd:
@@ -1223,20 +1338,29 @@ class family_handler:
                 "spectrum_cache": False, "first_block_cache": False, "flow_shift": False,
                 "custom_settings": [setting for setting in result["custom_settings"] if setting["id"] != H3_AUDIO_REFINEMENT_SETTING],
             })
+        if model_def.get("solarwm", False):  # a SolarWM-H3 world (models/minimax_h3/solarwm.py): causal chunks following the camera keys, with memory
+            from .solarwm import HISTORY_SETTINGS
+            from .world_texts import SOLARWM_DEEPY_INFOS, SOLARWM_DEEPY_PROMPT_INFOS, SOLARWM_INFOS, SOLARWM_PROMPT_INFOS
+            for key in WORLD_UNUSED_KEYS:
+                result.pop(key, None)
+            result.update({
+                "world_outputs": True, "sliding_window": False, "video_continuation": False, "v2i_switch_supported": False, "image_prompt_types_allowed": "S",
+                "inference_steps": False, "guidance_max_phases": 0, "no_negative_prompt": True, "spectrum_cache": False, "first_block_cache": False, "flow_shift": False,
+                "frames_minimum": 17, "frames_steps": 17,
+                "custom_guide": {"id": "custom_guide", "name": "World", "label": "Continue a World (.wgpworld of the Worlds gallery)", "type": "file", "default": None,
+                                 "required": False, "file_types": [".wgpworld"]},
+                "custom_settings": HISTORY_SETTINGS,
+                "infos": SOLARWM_INFOS, "prompt_infos": SOLARWM_PROMPT_INFOS, "deepy_infos": SOLARWM_DEEPY_INFOS, "deepy_prompt_infos": SOLARWM_DEEPY_PROMPT_INFOS,
+            })
+            return result
         if model_def.get("world_outputs", False):  # a pi-H3 world (models/minimax_h3/world.py): segments continued from their own latents
             if not dwd or reference_mode:
                 raise ValueError("pi-H3 worlds are declared on a pi-H3 DWD FL2VA model")
             from .world_texts import H3_WORLD_DEEPY_INFOS, H3_WORLD_DEEPY_PROMPT_INFOS, H3_WORLD_INFOS, H3_WORLD_PROMPT_INFOS
-            for key in ("sliding_window_defaults", "guide_custom_choices", "audio_prompt_type_sources", "mask_preprocessing", "video_guide_outpainting",
-                        "video_guide_outpainting_label", "custom_frames_injection", "audio_prompt_choices", "any_audio_prompt", "prompt_enhancer_def",
-                        "prompt_enhancer_button_label", "spoken_line_prompt", "end_frames_always_enabled", "output_audio_is_input_audio", "audio_guide_label",
-                        "audio_guide_window_slicing", "video_length_not_limited_by_audio", "video_guide_label", "one_image_ref_only"):
+            for key in WORLD_UNUSED_KEYS:
                 result.pop(key, None)
             result.update({
                 "world_outputs": True, "recycle_latents": "frames", "sliding_window": False, "video_continuation": False, "v2i_switch_supported": False,
-                # no CUDA graphs: each move's prompt has its own length, a new graph capture (+1.6 s) for every new key combination or event,
-                # against 0.1 s saved per pass once captured (5090, 832x480)
-                "cuda_graphs": [],
                 "image_prompt_types_allowed": "TS",  # a new world starts from text or a start image; a continued world from its own latents
                 "custom_guide": {"id": "custom_guide", "name": "World", "label": "Continue a World (.wgpworld of the Worlds gallery)", "type": "file", "default": None,
                                  "required": False, "file_types": [".wgpworld"]},
@@ -1246,12 +1370,25 @@ class family_handler:
         return result
 
     @staticmethod
+    def mockup_guide_task(base_model_type, part, settings=None):
+        """The prompt and input modes of a part of a 3D screenplay (models declaring mockup_guide), for the template's settings."""
+        return mockup_task(part, settings)
+
+    @staticmethod
     def query_world_explorer(base_model_type, manifest, memory):
+        if manifest.get("engine") == "solarwm":
+            from .solarwm import explorer_menus
+            return explorer_menus(manifest)
         from .world import explorer_menus
         return explorer_menus(manifest)
 
     @staticmethod
     def validate_generative_settings(base_model_type, model_def, inputs):
+        error = family_handler._validate_generative_settings(base_model_type, model_def, inputs)
+        return error if error is not None else _validate_self_refiner(base_model_type, model_def, inputs)
+
+    @staticmethod
+    def _validate_generative_settings(base_model_type, model_def, inputs):
         if int(inputs["image_mode"]) > 0 and int(inputs["batch_size"]) > 1:  # images denoised together share one schedule and the standard attention
             if int(inputs["guidance_phases"]) > 1:
                 return "MiniMax H3 generates several images at once in one phase: set Number of Images to 1 for two phases"
@@ -1370,6 +1507,16 @@ class family_handler:
             if inputs["sample_solver"] != "euler":
                 return "pi-H3 DWD requires the Euler sampler"
             inputs.update({"num_inference_steps": model_def["dwd"], "flow_shift": 12.0, "guidance_scale": 1.0, "guidance_phases": 1, "custom_sigmas": "", "skip_steps_cache_type": ""})
+        if model_def.get("solarwm", False):
+            from shared.utils.world_instructions import split_instructions
+            from .solarwm import WORLD_CONTROLS
+            try:
+                description = split_instructions(inputs["prompt"], WORLD_CONTROLS)[0]
+            except ValueError as error:
+                return str(error)
+            if inputs["custom_guide"] is None and ("S" not in inputs["image_prompt_type"] or not description):
+                return "A new SolarWM-H3 world needs a start image and a description of the scene"
+            return None
         if model_def.get("world_outputs", False):
             from shared.utils.world_instructions import split_instructions
             from .world import WORLD_CONTROLS
@@ -1396,6 +1543,8 @@ class family_handler:
         inputs["sliding_window_overlap"] = min(overlap, 107) if H3_CONTROL_LATENT_CONTINUATION and base_model_type in CONTROL_ARCHITECTURES else overlap
         from shared.utils.utils import get_outpainting_dims
 
+        if reference_compression_drop(inputs.get("custom_settings"), inputs.get("video_prompt_type") or "") is not None and inputs["skip_steps_cache_type"]:
+            return "MiniMax H3: Compress Control Video and Reference Frames cannot be combined with Step Skipping: set Step Skipping to No Skipping, or this option to Off"
         if model_def.get("veda", False):
             try:
                 h3_veda_full_layers(inputs.get("custom_settings"))
@@ -1405,10 +1554,11 @@ class family_handler:
         outpainting = get_outpainting_dims(inputs.get("video_guide_outpainting"), inputs.get("video_guide_outpainting_ratio", "")) is not None
         if outpainting and base_model_type not in CONTROL_ARCHITECTURES and not grouped_masking:
             return "MiniMax H3 outpainting requires Mask Denoising Mode to be set to Grouped Rows"
-        if grouped_masking and get_override(inputs["overrides"], "attention_mode") == "sol":
+        attention_mode = get_override(inputs["overrides"], "attention_mode")
+        if grouped_masking and attention_mode == "vsa":  # FastH3's attention, which cannot be changed
             masked_control = inputs.get("video_mask") is not None or outpainting or "A" in (inputs.get("video_prompt_type") or "")
             if masked_control:
-                return "MiniMax H3 Grouped Rows mask denoising is not compatible with Sol Attention; select Shared Timestep or another attention mode"
+                return "MiniMax H3 FastH3 does not support Grouped Rows mask denoising" + (" (needed by outpainting): use MiniMax H3 Ref2VA Pruned for outpainting" if outpainting else ": set Mask Denoising Mode to Shared Timestep, or use MiniMax H3 Ref2VA Pruned")
         if "~" in (inputs["video_prompt_type"] or ""):
             from .pipeline import H3_PHASE_2_TILE_COUNT, _spatial_tiles
 
@@ -1574,10 +1724,21 @@ class family_handler:
     def query_retired_files(model_type):
         """Checkpoints that earlier releases of a model type downloaded and its current definition no longer names (Models Manager
         lists them with the model, to delete them)."""
-        return {
+        retired = {
             "minimax_h3_fl2va_pruned": ["MiniMax-H3-FL2VA-pruned_bf16.safetensors", "MiniMax-H3-FL2VA-pruned_int8_convrot.safetensors"],
             "minimax_h3_ref2va_pruned": ["MiniMax-H3-Ref2VA-pruned_bf16.safetensors", "MiniMax-H3-Ref2VA-pruned_int8_convrot.safetensors"],
         }.get(model_type, [])
+        if "_pi_dwd_" in model_type:  # the pi-H3 1.0 modules, which the pi-H3 Release choice downloads again when selected
+            steps = 4 if model_type.endswith("_4step") else 2
+            return retired + [f"minimax_h3_fl2va_pi_{steps}step_dwd_{precision}.safetensors" for precision in ("bf16", "int8_convrot")]
+        # the INT8 VAEs before their qkv_split files, listed with each architecture's own model type
+        if model_type == P_H3_IMAGE_ARCHITECTURE:
+            return retired + ["p_h3_image/p_h3_image_vae_int8_convrot.safetensors"]
+        if model_type in (FL2VA_ARCHITECTURE, FL2VA_PRUNED_ARCHITECTURE, CONTROL_ARCHITECTURE, CONTROL_PRUNED_ARCHITECTURE, REF2VA_ARCHITECTURE, REF2VA_PRUNED_ARCHITECTURE,
+                          TTS_REF2VA_PRUNED_ARCHITECTURE, VIGGLE_ARCHITECTURE, VIGGLE_REMAKE_ARCHITECTURE):
+            return retired + ["minimax_h3/minimax_h3_video_vae_int8_convrot.safetensors", "minimax_h3/minimax_h3_lightvae_lite_int8_convrot.safetensors",
+                              "minimax_h3/MiniMax-H3-X2-Detail-v1_int8_convrot.safetensors"]
+        return retired
 
     @staticmethod
     def migrate_config(server_config, config_version):
@@ -1590,11 +1751,12 @@ class family_handler:
     @staticmethod
     def query_model_files(computeList, base_model_type, model_def=None):
         if base_model_type in H3_IMAGE_ARCHITECTURES:  # H3's text encoder, unchanged, or Pruna's distilled one
+            vae_file = model_def.get("video_vae_file", H3_IMAGE_VAE_FILE).rsplit("/", 1)[-1]  # the released decoder, or the VAE config's
             if model_def.get("text_encoder_folder") == P_H3_IMAGE_TEXT_ENCODER_FOLDER:
-                return [{"repoId": REPO_ID, "sourceFolderList": [H3_IMAGE_FOLDER], "fileList": [[H3_IMAGE_VAE_FILE.rsplit("/", 1)[-1]]]},
+                return [{"repoId": REPO_ID, "sourceFolderList": [H3_IMAGE_FOLDER], "fileList": [[vae_file]]},
                         {"repoId": P_H3_IMAGE_REPO_ID, "sourceFolderList": [P_H3_IMAGE_TEXT_ENCODER_FOLDER], "fileList": [["config.json", "tokenizer.json", "tokenizer_config.json"]]}]
             return [{"repoId": REPO_ID, "sourceFolderList": [H3_IMAGE_FOLDER, TEXT_ENCODER_FOLDER],
-                     "fileList": [[H3_IMAGE_VAE_FILE.rsplit("/", 1)[-1]], ["config.json", "tokenizer.json", "tokenizer_config.json", "preprocessor_config.json", "vocab.json"]]}]
+                     "fileList": [[vae_file], ["config.json", "tokenizer.json", "tokenizer_config.json", "preprocessor_config.json", "vocab.json"]]}]
         if base_model_type == P_H3_IMAGE_ARCHITECTURE:
             vae_file = model_def.get("video_vae_file", P_H3_IMAGE_VAE_FILE)
             return [{"repoId": P_H3_IMAGE_REPO_ID, "sourceFolderList": [P_H3_IMAGE_FOLDER, P_H3_IMAGE_TEXT_ENCODER_FOLDER, LATENT_UPSCALER_FOLDER],
@@ -1613,6 +1775,13 @@ class family_handler:
             file_lists.append([video_vae_file.rsplit("/", 1)[-1]])
         if "audio_vae_file" not in model_def:
             vae_files.append(AUDIO_VAE_FILE)
+        if model_def.get("solarwm", False):  # SolarWM-H3 worlds: the encoded silence their soundtrack rows are made of
+            from .solarwm import SILENCE_FILE
+            if "minimax_h3" in source_folders:
+                file_lists[source_folders.index("minimax_h3")].append(SILENCE_FILE)
+            else:
+                source_folders.append("minimax_h3")
+                file_lists.append([SILENCE_FILE])
         if vae_files:
             source_folders.append("")
             file_lists.append(vae_files)
@@ -1675,8 +1844,13 @@ class family_handler:
                                  fixed_prompt_filename=os.path.join(VIGGLE_ASSET_FOLDER, VIGGLE_PROMPT_FILE) if viggle else None,
                                  image_model=image_model, distilled_text_encoder=distilled_text_encoder, remake_mode=remake_mode)
         pipeline.ptd = model_def.get("ptd", False)
+        if model_def.get("dwd", 0):
+            pipeline.dwd_lora = model_def["preload_URLs"][0].split("|", 1)[0]
         pipeline.recycle_latents = model_def.get("recycle_latents", False)
-        if model_def.get("world_outputs", False):
+        if model_def.get("solarwm", False):
+            from .solarwm import SolarWorld
+            pipeline.world = SolarWorld(pipeline, model_type)
+        elif model_def.get("world_outputs", False):
             from .world import H3World
             pipeline.world = H3World(pipeline, model_type)
         pipe = {"transformer": pipeline.transformer}
@@ -1718,7 +1892,9 @@ class family_handler:
             # without a video decoding, such as pi-H3 DWD, then keep only the transformer between samples); a world's segments alternate
             # them within one generation
             offload_kwargs["coTenantsMap"] = {"audio_vae": ["transformer"], "transformer": ["audio_vae"]}
-            if model_def.get("recycle_latents") == "frames":  # each continuation encodes its overlap beside the transformer
+            if model_def.get("solarwm", False):  # a SolarWM move decodes its chunks beside the transformer
+                offload_kwargs["coTenantsMap"] = {"vae": ["transformer"], "transformer": ["vae"]}
+            elif model_def.get("recycle_latents") == "frames":  # each continuation encodes its overlap beside the transformer
                 offload_kwargs["coTenantsMap"] = {"audio_vae": ["transformer", "video_encoder"], "video_encoder": ["transformer", "audio_vae"], "transformer": ["audio_vae", "video_encoder"]}
         return pipeline, offload_kwargs
 
@@ -1850,7 +2026,10 @@ class family_handler:
             ui_defaults.update({"num_inference_steps": HYPERFLOW_DEFAULT_STEPS, "flow_shift": HYPERFLOW_VIDEO_SHIFT, "guidance_phases": 1, "sample_solver": "euler"})
         if model_def.get("dwd", 0):
             ui_defaults.update({"num_inference_steps": model_def["dwd"], "guidance_phases": 1, "sample_solver": "euler"})
-        if model_def.get("world_outputs", False):
+        if model_def.get("solarwm", False):
+            ui_defaults.update({"video_length": 170, "resolution": "832x480", "image_prompt_type": "S", "video_prompt_type": "", "audio_prompt_type": "", "prompt_enhancer": "",
+                                "num_inference_steps": 4, "guidance_scale": 1.0, "guidance_phases": 1, "multi_prompts_gen_type": "FG"})
+        elif model_def.get("world_outputs", False):
             ui_defaults.update({"video_length": 107, "resolution": "832x480", "image_prompt_type": "T", "video_prompt_type": "", "audio_prompt_type": "", "prompt_enhancer": "",
                                 "multi_prompts_gen_type": "FG"})  # the whole prompt is one world description, whatever its lines
         if base_model_type in CONTROL_ARCHITECTURES:

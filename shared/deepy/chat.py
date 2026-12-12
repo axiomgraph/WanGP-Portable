@@ -65,7 +65,7 @@ SESSION_DUPLICATE_BUTTON_ID = "assistant_chat_session_duplicate_button"
 SESSION_EXPORT_BUTTON_ID = "assistant_chat_session_export_button"
 SESSION_IMPORT_BUTTON_ID = "assistant_chat_session_import_button"
 SESSION_DELETE_BUTTON_ID = "assistant_chat_session_delete_button"
-_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".jfif", ".pjpeg"}
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff", ".jfif", ".pjpeg", ".svg"}
 _VIDEO_EXTENSIONS = deepy_video_tools.VIDEO_EXTENSIONS
 _AUDIO_EXTENSIONS = {".wav", ".mp3", ".aac", ".m4a", ".flac", ".ogg", ".opus"}
 _ARCHIVE_EXTENSIONS = {".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz"}
@@ -241,7 +241,7 @@ def get_css() -> str:
 
 
 def get_javascript() -> str:
-    shared_scripts = '\n'.join((Path(__file__).parents[1] / 'gradio' / name).read_text(encoding='utf-8') for name in ('form_sync.js', 'generation_state.js'))
+    shared_scripts = '\n'.join((Path(__file__).parents[1] / 'gradio' / name).read_text(encoding='utf-8') for name in ('page_gpu.js', 'form_sync.js', 'generation_state.js'))
     return shared_scripts + '\n' + "\n".join((Path(__file__).with_name("web") / name).read_text(encoding="utf-8") for name in ("transport.js", "gradio_transport.js", "chat.js", "compact_actions.js", "voice.js", "workspaces.js", "gallery_selection.js", "media_view.js", "workspace_viewer.js", "app_player.js", "hybrid_transport.js"))
 
 
@@ -430,7 +430,7 @@ def create_assistant_turn(session) -> str:
     record = {
         "id": _next_message_id(session, "assistant"),
         "role": "assistant",
-        "author": "Deepy",
+        "author": str(session.assistant_name or "").strip() or "Deepy",  # a session with its own name (session_identity)
         "created_at": _time_label(),
         "blocks": [],
         "attachments": [],
@@ -1840,7 +1840,7 @@ def _compose_message_payload(record: dict[str, Any], body_html: str, copy_text: 
     end_badge_html = "" if len(end_badge_text) == 0 else f"<div class='chat__message-end'><span class='chat__message-end-badge'>{html.escape(end_badge_text)}</span></div>"
     card_html = (
         f"<article class='chat__message chat__message--{html.escape(role)}' data-message-id='{html.escape(str(record.get('id', '')))}'>"
-        f"<div class='chat__avatar'>{html.escape('You' if role == 'user' else 'Deepy')}</div>"
+        f"<div class='chat__avatar'>{html.escape('You' if role == 'user' else str(record.get('author') or 'Deepy'))}</div>"
         f"<div class='chat__message-card'>"
         f"<div class='chat__meta'>"
         f"<div class='chat__meta-left'>{badge_html}</div>"

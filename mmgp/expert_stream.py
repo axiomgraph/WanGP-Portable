@@ -12,12 +12,14 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 
+from . import allocator, memory_pressure, read_ahead
 from .read_ahead import cold_ranges, prefetch_ranges
 
 ENABLED = "prefill" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # proven: the switch goes with the others at the end
 REGION_BYTES = 128 << 20  # a batch of experts: one region of the ring, one transfer, one launch of the kernels
 RING_REGIONS = 12  # about one layer and a half of the largest experts: the next layer's can arrive while this one's are read
 MIN_RING_REGIONS = 8  # with less free VRAM: a longer chunk reads each expert for more tokens, a longer ring only overlaps more of them
+MIN_ALLOCATED_REGIONS = 2  # the ring allocated when the VRAM planned for it is no longer free: a batch read while the next one arrives
 AHEAD_TOKENS = 4096  # from this many tokens nearly every expert of a layer is routed: the experts stream before their routing is known; below, each layer's routed experts once it is
 COPY_THREADS = 4  # the CPU copies, beside the transfers that read what they wrote: 13 GiB/s with 3 threads, 16 with 4, no more beyond
 TAKE_EXPERTS = 16  # experts per job of CPU copies
@@ -57,9 +59,25 @@ def _take(job):
     np.take(source, experts, axis=0, out=target, mode="clip")
 
 
-def _copy_batch(staged, batch, pool=None):
+def file_reads():
+    """None where the experts are copied from their checkpoint's mapping, whose pages stay in the working set (the file cache serves their
+    next read). Else they are read from their file and nothing of it stays in the working set (read_ahead.split_reads): where every weight
+    is to be read by the drive (direct reads "always": True, the drive itself reads what is not in RAM) or mapped copies are off (False)."""
+    if not read_ahead.cached_reads() or read_ahead.direct_mode() != "always" and read_ahead.mapped_copies():
+        return None
+    return read_ahead.direct_mode() == "always"
+
+
+def _copy_batch(staged, batch, pool=None, file=None, uncached=False):
     """The batch's experts into a locked buffer on the helpers, a call per job: each holds the GIL once, and the thread that launches the kernels loses it less often (memmoves per run: 2100 tokens/s at 8K, these: 2770). What a drive must read is read first,
-    in large requests (the threads would fault it in 64 KiB reads)."""
+    in large requests (the threads would fault it in 64 KiB reads). file (see file_reads): its runs read from their file instead; uncached: a bank
+    that the plan does not keep in the file cache (Residency._file_banks): read by the drive unless it is clearly slower so (read_ahead.direct_source)."""
+    if file is not None:
+        import ctypes
+        base = staged.data_ptr()
+        for target, source, nbytes in read_ahead.split_reads([(base + offset, source, nbytes) for source, nbytes, offset in batch.runs], file, False, uncached)[0]:
+            ctypes.memmove(target, source, nbytes)  # not in a checkpoint file, or buffered reads turned off by an error of the system
+        return
     cold = cold_ranges([(source, nbytes) for source, nbytes, _ in batch.runs])
     if cold:
         prefetch_ranges(cold)
@@ -116,7 +134,8 @@ class _Lanes:
     def take(self, bank, routed, routing=None):
         self.note(bank, routed, routing)
         with self.first.cond:
-            first = self.first.plan.pop(bank, [])
+            uses = self.first.plan.get(bank)
+            first = uses.popleft() if uses else []
             for batch in first:
                 if not batch.started and not routed[batch.experts].any():  # none of it is read
                     batch.layout(batch.experts[:0])
@@ -129,8 +148,8 @@ class _Lanes:
         self.on_cpu = self.second.on_cpu
         return batches
 
-    def addresses(self, bank, batches):
-        return self.second.addresses(bank, batches)
+    def addresses(self, bank, batches, wanted=None):
+        return self.second.addresses(bank, batches, wanted)
 
     def wait(self, batch):
         batch.stream.wait(batch)
@@ -163,31 +182,47 @@ class ExpertStream:
         self.planned_count = self.issued_count = self.released_count = 0
         self.stop = False
         self.error = None
-        self.plan, self.batches = {}, []
+        self.plan, self.batches = {}, []  # bank -> its batches for each of its uses, in order
         self.ahead = tokens >= AHEAD_TOKENS
+        self.file = file_reads() if tokens >= POOL_TOKENS else None  # a long pass reads most experts once: a pass of few tokens (decoding) keeps the mapping, read again at once
+        self.file_banks = None  # direct reads in auto mode: the banks of this pass that the file cache does not keep, read from their checkpoint (Residency._file_banks)
         if self.ahead:
             for bank in banks:
-                self.plan[bank] = self._batches(bank, np.nonzero(bank._flags == 0)[0])
-                self.pending.extend(self.plan[bank])
+                batches = self._batches(bank, np.nonzero(bank._flags == 0)[0])
+                self.plan.setdefault(bank, collections.deque()).append(batches)
+                self.pending.extend(batches)
             self._allocate()
         elif sent is not None:  # locked batches sent before their routing is known: the lane of a short pass that runs ahead (_Lanes)
             for bank, parts in sent.items():
-                self.plan[bank] = [_Batch(bank, members, self.planned_count + number, pinned, self) for number, (members, pinned) in enumerate(parts)]
+                batches = [_Batch(bank, members, self.planned_count + number, pinned, self) for number, (members, pinned) in enumerate(parts)]
+                self.plan[bank] = collections.deque([batches])
                 self.planned_count += len(parts)
-                self.batches.extend(self.plan[bank])
-                self.pending.extend(self.plan[bank])
+                self.batches.extend(batches)
+                self.pending.extend(batches)
             self.ring = torch.empty(min(self.regions, self.planned_count) * self.region_bytes, dtype=torch.uint8, device=self.device)
-            self.base = self.ring.data_ptr()
-            self.regions = self.ring.numel() // self.region_bytes
+            self._own_ring()
         self.threads = [threading.Thread(target=self._stage, name="mmgp_expert_stage", daemon=True)] + [threading.Thread(target=self._transfer, args=(stream,), name="mmgp_expert_transfer", daemon=True) for stream in self.copy_streams]
         for thread in self.threads:
             thread.start()
 
     def _allocate(self):
         if self.ring is None and self.planned_count:
-            self.ring = torch.empty(min(self.regions, self.planned_count) * self.region_bytes if self.ahead else self.regions * self.region_bytes, dtype=torch.uint8, device=self.device)
-            self.base = self.ring.data_ptr()
-            self.regions = self.ring.numel() // self.region_bytes
+            regions = min(self.regions, self.planned_count) if self.ahead else self.regions
+            if allocator.active == "vmm":
+                # what is free now, the pass's first activations made: a shorter ring reads the experts in more batches, where an allocation that runs short makes
+                # experts leave in the middle of the pass (few can: their banks are in use), then preloaded blocks of the model
+                regions = max(MIN_ALLOCATED_REGIONS, min(regions, (allocator.room(self.device) - memory_pressure.HEADROOM) // self.region_bytes))
+            self.ring = torch.empty(regions * self.region_bytes, dtype=torch.uint8, device=self.device)
+            self._own_ring()
+
+    def _own_ring(self):
+        """The ring is allocated on the current stream, whose queued kernels may still use its memory (the allocator reuses blocks in that
+        stream's order): the copy streams, which write into it, wait for them first. Without this, a pass's first batches could be
+        overwritten by the work queued before it (garbage experts, NaN outputs, from the fourth pass of a MAGI-2 preview)."""
+        self.base = self.ring.data_ptr()
+        self.regions = self.ring.numel() // self.region_bytes
+        for copies in self.copy_streams:
+            copies.wait_stream(torch.cuda.current_stream())
 
     def _batches(self, bank, experts, routing=None):
         count = batch_experts(bank)
@@ -236,7 +271,8 @@ class ExpertStream:
                         slot = self.free_buffers.popleft()
                     if self.armed[slot]:
                         self.transfers[slot].synchronize()  # the transfer that read this buffer last is complete
-                    _copy_batch(self.staging[slot], batch)
+                    planned = self.file is None and bool(self.file_banks) and batch.bank in self.file_banks  # left out of the file cache by the plan
+                    _copy_batch(self.staging[slot], batch, file=True if planned else self.file, uncached=planned)
                     with self.cond:
                         self.staged.append((batch, slot))
                         self.cond.notify_all()
@@ -275,7 +311,8 @@ class ExpertStream:
     def take(self, bank, routed, routing=None):
         """The batches of bank in their order: planned ahead, or now from its routing (bool [experts]; routing: its tokens per expert). on_cpu then gives the experts left to the CPU."""
         self.on_cpu = None
-        batches = self.plan.pop(bank, None)
+        uses = self.plan.get(bank)
+        batches = uses.popleft() if uses else None
         if batches is not None:
             with self.cond:
                 for batch in batches:
@@ -291,12 +328,14 @@ class ExpertStream:
                 self.cond.notify_all()
         return batches
 
-    def addresses(self, bank, batches):
-        """int64 [experts, tensors] on the GPU: where the experts of the batches of a bank land, zero for the others."""
+    def addresses(self, bank, batches, wanted=None):
+        """int64 [experts, tensors] on the GPU: where the experts of the batches of a bank land, zero for the others (and for those wanted, bool [experts], leaves out)."""
         table = np.zeros((bank.num_experts, len(bank.expert_tensor_names)), dtype=np.int64)
         for batch in batches:
             table[batch.experts] = batch.addresses(batch.stream.base + batch.index % batch.stream.regions * batch.stream.region_bytes)
-        return torch.from_numpy(table).to(self.device)
+        if wanted is not None:
+            table[~wanted] = 0
+        return torch.from_numpy(table).pin_memory().to(self.device, non_blocking=True)  # from locked RAM: a copy from pageable RAM would wait for the GPU's queued work
 
     def wait(self, batch):
         """What is queued next on the current stream runs after the batch's transfer."""

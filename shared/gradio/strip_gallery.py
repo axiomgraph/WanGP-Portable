@@ -579,6 +579,7 @@ for (const id of __STRIP_GALLERY_IDS__) SG.whenElement('#' + id + '_gallery_html
             .world-viewer.exploring .world-view-actions {{ position: absolute; top: 12px; right: 12px; z-index: 5; flex-direction: column; gap: 0; }}
             .world-viewer .world-view-actions button div, .world-viewer .world-view-actions button svg, .world-viewer .world-view-actions button svg * {{ color: inherit; }}
             .world-viewer .world-actions-row .world-memory {{ position: relative; cursor: pointer; }}
+            .world-viewer .world-start-setting select {{ max-width: 15em; }}
             .world-viewer .world-actions-row .world-unavailable {{ color: #fff; opacity: 0.8; font-size: 13px; }}
             .world-viewer .world-actions-row .world-memory-button {{ background: transparent; border: 0; margin: 0; padding: 0 2px; color: #fff; font-size: 13px; cursor: pointer; }}  /* no theme margin: aligned with its label */
             .world-viewer .world-actions-row .world-memory-button::after {{ content: " ▾"; opacity: 0.8; }}
@@ -1500,6 +1501,7 @@ class WorldGallery(StripGallery):
         manifest = cls.read_manifest(path)
         poster = f' poster="{cls._poster(path)}"'
         from shared.gradio.world_explorer import explorer_choices, explorer_menus, world_model_available
+        from shared.utils.world_exploration import start_settings
         if not world_model_available(manifest):  # its model was removed or disabled: the world's video plays, without the explorer
             return f"""<wangp-world-viewer class="world-viewer" data-world="{html.escape(path)}" data-video="{video_url}" style="height:{cls.viewer_height}px">
 <video class="world-video" src="{video_url}"{poster} autoplay loop muted playsinline></video>
@@ -1515,6 +1517,13 @@ class WorldGallery(StripGallery):
         move_frames = {value: frames for value, _, frames in menus["seconds"]}
         seconds = "".join(f'<option value="{value}" data-frames="{frames}"{" selected" if value == chosen["seconds"] else ""}>{label}</option>' for value, label, frames in menus["seconds"])
         steps = "".join(f'<option value="{value}"{" selected" if value == chosen["steps"] else ""}>{label}</option>' for value, label in menus["steps"])
+        start_setting = ""
+        for setting in start_settings(menus):  # the model settings offered before Explore
+            selected = menus["task"].get("custom_settings", {}).get(setting["id"], setting["default"])
+            options = "".join(f'<option value="{html.escape(value)}"{" selected" if value == selected else ""}>{html.escape(label)}</option>'
+                              for label, value in setting["choices"])
+            start_setting += (f'<label class="world-start-setting" data-setting="{html.escape(setting["id"])}" title="{html.escape(setting["info"])}">'
+                              f'{html.escape(setting["name"])} <select>{options}</select></label>')
         # the Memory menu: a list drawn inside the viewer (a native menu with these labels leaves the window); the hidden select keeps the
         # value, its options the data the labels are made from (WangpWorld.memoryLabels: moves of the chosen length)
         memory = "".join(f'<option value="{value}" data-seconds="{video_seconds}" data-needs="{needs}"{" selected" if value == chosen["memory"] else ""}></option>'
@@ -1535,6 +1544,7 @@ class WorldGallery(StripGallery):
 <div class="world-viewer-actions" role="group" aria-label="World Actions">
 <div class="world-actions-row">
 <label class="world-seconds" title="Length of each move">Move <select aria-label="Move Length">{seconds}</select></label>
+{start_setting}
 <label class="world-steps" title="Quality of the moves: fewer denoising steps answer faster"{" hidden" if len(menus["steps"]) < 2 else ""}>Quality <select aria-label="Move Quality">{steps}</select></label>
 <div class="world-memory" title="{html.escape(menus["memory_title"])}"{" hidden" if len(menus["memory"]) < 2 else ""}>Memory <select aria-label="Move Memory" hidden>{memory}</select><button type="button" class="world-memory-button" aria-haspopup="listbox">{moves(chosen["memory"])}</button><div class="world-memory-list" role="listbox" hidden><div class="world-memory-note">Memory needs at this world's {manifest["width"]}x{manifest["height"]}, memory profile {menus["memory_profile"]["profile"]}</div>{memory_items}</div></div>
 <a href="{html.escape(gradio_file_url(path))}" download="{name}" title="Download the World File" aria-label="Download {name}">{cls._icon("download")}</a>
@@ -1575,10 +1585,12 @@ window.WangpWorld = window.WangpWorld || (function () {
   const MAX_QUEUED_MOVES = 8, MOVES_AHEAD = 2, HOLD_MS = 400, ESC_TWICE_MS = 400;
 
   function send(payload) {
-    const box = document.querySelector('#wangp_world_request textarea, #wangp_world_request input');
+    const endpoint = payload.action === 'retire' ? 'wangp_world_retired' : 'wangp_world_request';
+    const box = payload.async_clip ? session.moveInputs[(payload.seq - 1) % session.moveInputs.length]
+                                  : document.querySelector('#' + endpoint + ' textarea, #' + endpoint + ' input');
     if (!box) return;
     const proto = box.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    Object.getOwnPropertyDescriptor(proto, 'value').set.call(box, JSON.stringify({...payload, request: ++requests}));
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(box, JSON.stringify({viewer: session?.id, ...payload, request: ++requests}));
     box.dispatchEvent(new Event('input', {bubbles: true}));
   }
   function status(text) { if (session) session.viewer.querySelector('.world-status').textContent = text; }
@@ -1654,17 +1666,17 @@ window.WangpWorld = window.WangpWorld || (function () {
       if (session === current) showHelp();
     }).catch(() => {});
   }
-  function showClip(url) {
+  function showClip(url, id) {
     // the clips are shown one after the other, each in full: a clip that arrives while the previous one still waits for its turn (a model
     // faster than playback) queues behind it instead of replacing it
-    const viewer = session.viewer;
-    session.clips = (session.clips || Promise.resolve()).then(() => presentClip(viewer, url));
+    const current = session;
+    current.clips = (current.clips || Promise.resolve()).then(() => presentClip(current, url, id));
   }
   function lastFrameShown(video) {
     // resolves when the video's last frame has been on screen for one frame: its 'ended' event comes later (a visible hitch between
-    // clips); a video already ended or paused (the world's own video at its end) resolves at once
+    // clips). The gallery video is already at the world's end; a move may still be starting or paused by the viewer.
     return new Promise((resolve) => {
-      if (video.ended || video.paused && !(session && session.resumed)) { resolve(); return; }
+      if (video === session.worldVideo || video.ended) { resolve(); return; }
       video.addEventListener('ended', resolve, {once: true});
       if (!video.requestVideoFrameCallback) return;
       let previous = null;
@@ -1677,29 +1689,36 @@ window.WangpWorld = window.WangpWorld || (function () {
       video.requestVideoFrameCallback(check);
     });
   }
-  function presentClip(viewer, url) {
-    // the clip loads in a second video under the shown one and takes its place once loaded and once the shown clip's last frame has
-    // been shown: no blank or stale frame, no pause between clips; nothing changes while the viewer paused (double Esc).
-    // The hidden video never plays before its turn: the world's own video, which serves as the second one from the second move on,
-    // autoplays, and would otherwise run the clip while hidden and show it from its middle or its end
-    if (!session || session.viewer !== viewer) return;
-    const shown = viewer.querySelector('.world-video:not(.world-buffer)');
-    let next = viewer.querySelector('.world-video.world-buffer');
-    if (!next) {
-      next = document.createElement('video');
-      next.className = 'world-video world-buffer'; next.muted = true; next.playsInline = true;
-      shown.before(next);
-    }
-    next.autoplay = false; next.loop = false;
-    const loaded = new Promise((resolve) => { next.addEventListener('loadeddata', resolve, {once: true}); next.addEventListener('error', resolve, {once: true}); });
+  async function presentClip(current, url, id) {
+    if (session !== current) return;
+    const shown = current.viewer.querySelector('.world-video:not(.world-buffer)');
+    // A reused video can paint its poster or its previous source at a join. Give each move its own
+    // poster-free video and prepare its first frame underneath the outgoing clip.
+    const next = document.createElement('video');
+    next.className = 'world-video world-buffer'; next.muted = true; next.playsInline = true; next.preload = 'auto';
+    shown.before(next);
+    const ready = new Promise((resolve) => {
+      next.addEventListener('error', resolve, {once: true});
+      if (next.requestVideoFrameCallback) next.requestVideoFrameCallback(resolve);
+      else next.addEventListener('loadeddata', resolve, {once: true});
+    });
     const ended = lastFrameShown(shown);
     next.src = url;
-    return Promise.all([loaded, ended]).then(() => session && session.viewer === viewer && session.resumed).then(() => {
-      if (!session || session.viewer !== viewer || next.getAttribute('src') !== url || next.error) return;
-      shown.pause(); shown.classList.add('world-buffer'); next.classList.remove('world-buffer');
-      next.before(shown);  // the next clip loads underneath (painted before it in the page): never a stale frame of a hidden video at a switch
-      next.play().catch(() => {});
-    });
+    await Promise.all([ready, ended]);
+    await current.resumed;
+    if (session !== current) return;
+    if (next.error) { next.remove(); return; }
+    shown.pause(); shown.remove();
+    next.classList.remove('world-buffer');
+    next.play().catch(() => {});
+    if (shown !== current.worldVideo) {
+      shown.removeAttribute('src'); shown.load();  // release the outgoing MP4 after its replacement is on screen
+      current.retiredThrough = id - 1;
+      if (!current.retireTimer) current.retireTimer = setTimeout(() => {
+        current.retireTimer = null;
+        if (session === current) send({action: 'retire', path: current.path, through: current.retiredThrough});
+      }, 150);
+    }
   }
   function showKeys() {
     if (!session) return;
@@ -1710,18 +1729,20 @@ window.WangpWorld = window.WangpWorld || (function () {
     // a model whose menus queue moves (queue_moves): up to MOVES_AHEAD moves on their way, so that the model starts the next one as soon
     // as a move is generated, while its clip is written for the viewer. Keys pressed during a move make the next moves, in order; a key
     // held for HOLD_MS keeps the walk going (a tap makes one move)
-    while (session.inflight < MOVES_AHEAD) {
+    // One additional move can be encoding while two generation requests are in flight. Bound raw frames when the disk falls behind.
+    while (session.generating.size < MOVES_AHEAD && session.seq - session.nextClip + 1 < session.moveInputs.length) {
       const queued = session.queue.length ? session.queue.shift() : null;
       const held = session.held.size && Date.now() - session.heldSince >= HOLD_MS ? [...session.held] : null;
-      const keys = queued || (session.inflight ? held : [...new Set([...session.held, ...session.pressed])]) || [], text = session.text;
+      const keys = queued || (session.seq >= session.nextClip ? held : [...new Set([...session.held, ...session.pressed])]) || [], text = session.text;
       if (!keys.length && !text) {
-        if (!session.inflight) status(session.moves ? '' : 'Hold ' + hold());
+        if (session.seq < session.nextClip) status(session.moves ? '' : 'Hold ' + hold());
         if (session.held.size && !session.holdTimer) session.holdTimer = setTimeout(() => { if (session) { session.holdTimer = null; maybeMove(); } }, HOLD_MS);
         break;
       }
-      session.inflight += 1; session.pressed.clear(); session.text = '';
+      const seq = ++session.seq;
+      session.generating.add(seq); session.pressed.clear(); session.text = '';
       status(text ? 'Generating: ' + text : 'Generating…');
-      send({action: 'move', path: session.path, keys: keys.join('+'), text: text, seconds: session.seconds, steps: session.steps, memory: session.memory, seq: ++session.seq});
+      send({action: 'move', path: session.path, keys: keys.join('+'), text: text, seconds: session.seconds, steps: session.steps, memory: session.memory, seq, async_clip: true});
     }
     showKeys();
   }
@@ -1740,7 +1761,7 @@ window.WangpWorld = window.WangpWorld || (function () {
     const resolve = session.resume;
     session.resumed = session.resume = null;
     const shown = session.viewer.querySelector('.world-video:not(.world-buffer)');
-    if (shown && !shown.ended && shown.currentTime < shown.duration - 0.01) shown.play().catch(() => {});
+    if (shown !== session.worldVideo && !shown.ended) shown.play().catch(() => {});
     status('');
     resolve();
   }
@@ -1797,41 +1818,45 @@ window.WangpWorld = window.WangpWorld || (function () {
       if (session.resumed) resume();
       if (!session.held.size) session.heldSince = Date.now();
       session.held.add(key); session.pressed.add(key);
-      if (session.layout.queue && session.inflight && !event.repeat && session.queue.length < MAX_QUEUED_MOVES) session.queue.push([...session.held]);
+      if (session.layout.queue && session.seq >= session.nextClip && !event.repeat && session.queue.length < MAX_QUEUED_MOVES) session.queue.push([...session.held]);
       maybeMove();
     }
     else session.held.delete(key);
     showKeys();
   }
-  function onFullscreen() { if (session && document.fullscreenElement !== session.viewer) leave(); }
+  function onFullscreen() { if (session?.enteredFullscreen && document.fullscreenElement !== session.viewer) leave(); }
   function start(viewer) {
     if (session) leave();
     const choice = (name) => viewer.querySelector('.world-' + name + ' select').value;
-    session = {viewer: viewer, path: viewer.dataset.world, layout: JSON.parse(viewer.dataset.controls), held: new Set(), pressed: new Set(), queue: [], inflight: 0, seq: 0, nextClip: 1, clipUrls: {}, heldSince: 0, holdTimer: null, busy: true, ready: false, text: '',
+    const video = viewer.querySelector('.world-video');  // restored to the gallery on leaving
+    const moveInputs = Array.from(document.querySelectorAll('[id^="wangp_world_move_"]'), el => el.querySelector('textarea, input'));
+    session = {id: Math.random().toString(36).slice(2), viewer: viewer, worldVideo: video, path: viewer.dataset.world, layout: JSON.parse(viewer.dataset.controls), moveInputs, held: new Set(), pressed: new Set(), queue: [], generating: new Set(), seq: 0, nextClip: 1, clipUrls: {}, heldSince: 0, holdTimer: null, busy: true, ready: false, text: '',
                seconds: parseFloat(choice('seconds')), steps: parseInt(choice('steps')), memory: parseInt(choice('memory')), moves: 0};
     viewer.classList.add('exploring');
-    const video = viewer.querySelector('.world-video');  // the exploration continues from the world's last frame
     video.loop = false; video.pause();
-    // once the world's video is known: this element shows the clips later, which must not be moved to their end
-    const world = video.getAttribute('src');
-    const toEnd = () => { if (session && session.viewer === viewer && video.getAttribute('src') === world) video.currentTime = Math.max(0, video.duration - 0.05); };
+    const toEnd = () => { video.currentTime = Math.max(0, video.duration - 0.05); };
     if (isFinite(video.duration)) toEnd();
-    else video.addEventListener('loadedmetadata', toEnd, {once: true});
+    else if (viewer.dataset.video) video.addEventListener('loadedmetadata', toEnd, {once: true});
     document.addEventListener('keydown', onKey, true);
     document.addEventListener('keyup', onKey, true);
     document.addEventListener('fullscreenchange', onFullscreen);
     showHelp();
     learnLayout();
-    if (viewer.requestFullscreen) viewer.requestFullscreen().then(lockEscape).catch(() => {});
+    const current = session;
+    if (viewer.requestFullscreen) viewer.requestFullscreen().then(() => {
+      if (session === current && document.fullscreenElement === viewer) { current.enteredFullscreen = true; lockEscape(); }
+    }).catch(() => {});
     status('Preparing the world… (the model loads the first time)');
-    send({action: 'start', path: session.path, seconds: session.seconds, steps: session.steps, memory: session.memory});
+    const startSettings = Object.fromEntries([...viewer.querySelectorAll('.world-start-setting')].map(label => [label.dataset.setting, label.querySelector('select').value]));
+    send({action: 'start', path: session.path, seconds: session.seconds, steps: session.steps, memory: session.memory,
+          ...(Object.keys(startSettings).length && {start_settings: startSettings})});
   }
-  function leave(suspend = false) {
+  function leave() {
     if (!session) return;
     if (session.replay) stopReplay();
     const current = session;
     session = null;
-    clearTimeout(current.errorTimer); clearTimeout(current.holdTimer); clearTimeout(current.escTimer);
+    clearTimeout(current.errorTimer); clearTimeout(current.holdTimer); clearTimeout(current.escTimer); clearTimeout(current.retireTimer);
     if (current.resume) current.resume();
     if (navigator.keyboard && navigator.keyboard.unlock) navigator.keyboard.unlock();
     refreshStats();
@@ -1839,38 +1864,41 @@ window.WangpWorld = window.WangpWorld || (function () {
     document.removeEventListener('keyup', onKey, true);
     document.removeEventListener('fullscreenchange', onFullscreen);
     current.viewer.classList.remove('exploring', 'world-ui-hidden', 'world-ready', 'world-stats-shown');
-    const [video, ...buffers] = current.viewer.querySelectorAll('.world-video');
-    buffers.forEach((buffer) => buffer.remove());
-    video.classList.remove('world-buffer');
-    // back to where the exploration started: the world's video paused at its last frame, or its poster (a world saved without video)
+    const video = current.worldVideo;
+    current.viewer.querySelectorAll('.world-video').forEach((clip) => { if (clip !== video) clip.remove(); });
+    if (video.parentNode !== current.viewer) current.viewer.prepend(video);
+    // The gallery keeps its own video at the end of the world, including its poster for a world saved without video.
     video.loop = true; video.autoplay = false;
     video.pause();
-    if (!suspend && current.viewer.dataset.video) {
-      video.src = current.viewer.dataset.video;
-      video.addEventListener('loadedmetadata', () => { video.currentTime = Math.max(0, video.duration - 0.05); }, {once: true});
-    } else if (!suspend) { video.removeAttribute('src'); video.load(); }
     if (document.fullscreenElement === current.viewer) document.exitFullscreen().catch(() => {});
-    send({action: 'leave', path: current.path});
+    send({action: 'leave', path: current.path, viewer: current.id});
   }
   function onResponse(value) {
     let response;
     try { response = JSON.parse(value || '{}'); } catch (error) { return; }
-    if (!session || response.path !== session.path) return;
+    if (!session || response.path !== session.path || (response.viewer && response.viewer !== session.id)) return;
     if (response.action === 'ready') {
       session.ready = true; session.busy = false;
       session.viewer.classList.add('world-ready');
       status('Ready: hold ' + hold());
       refreshStats();
       maybeMove();
+    } else if (response.action === 'generated') {
+      if (session.generating.delete(response.seq)) maybeMove();
     } else if (response.action === 'clip') {
+      if (response.seq != null && (response.seq < session.nextClip || session.clipUrls[response.seq])) return;
       session.moves += 1;
-      if (response.seq == null) { session.busy = false; showClip(response.url); }
+      if (response.seq == null) { session.busy = false; showClip(response.url, response.clip_id); }
       else {  // moves sent ahead: their clips are shown in their order, whatever order their answers come in
-        session.inflight -= 1; session.clipUrls[response.seq] = response.url;
-        while (session.clipUrls[session.nextClip]) { showClip(session.clipUrls[session.nextClip]); delete session.clipUrls[session.nextClip++]; }
+        session.generating.delete(response.seq); session.clipUrls[response.seq] = response.url;
+        while (session.clipUrls[session.nextClip]) { showClip(session.clipUrls[session.nextClip], session.nextClip); delete session.clipUrls[session.nextClip++]; }
       }
-      if (response.stats) { session.moveStats = session.live = response.stats; showStats(); }
-      status(session.inflight ? 'Generating…' : '');
+      if (response.stats && (!session.moveStats || response.stats.moves >= session.moveStats.moves)) {
+        session.moveStats = response.stats;
+        if (response.stats.ram_total_gb != null) session.live = response.stats;
+        showStats();
+      }
+      status(session.generating.size ? 'Generating…' : '');
       maybeMove();
     } else if (response.action === 'saved') {
       session.busy = false;
@@ -1893,7 +1921,7 @@ window.WangpWorld = window.WangpWorld || (function () {
   }
   function render(record) {
     // the world's own video and the moves made so far, decoded by the model: recorded in the Video gallery, or replayed here
-    if (!session || !session.ready || session.busy || session.inflight || session.replay) return;
+    if (!session || !session.ready || session.busy || session.seq >= session.nextClip || session.replay) return;
     if (!record && session.replayUrl && session.replayMoves === session.moves) { startReplay(session.replayUrl); return; }
     session.busy = true;
     status(record ? 'Recording the video of the world and your moves…' : 'Preparing the replay…');
@@ -1931,7 +1959,7 @@ window.WangpWorld = window.WangpWorld || (function () {
   });
   function saveWorld() {
     // the world and the moves made so far, as a new world of the Worlds gallery (shown there once the viewer leaves)
-    if (!session || !session.ready || session.busy || session.inflight || session.replay) return;
+    if (!session || !session.ready || session.busy || session.seq >= session.nextClip || session.replay) return;
     if (!session.moves) { status('Make a move first: the saved world is this world followed by your moves'); return; }
     session.busy = true;
     status('Saving the world and your moves…');
@@ -1982,7 +2010,7 @@ window.WangpWorld = window.WangpWorld || (function () {
     connectedCallback() {queueMicrotask(() => {if (this.isConnected) this.refresh();});}
     disconnectedCallback() { this.suspend(); }
     suspend() {
-      if (session?.viewer === this) leave(true);
+      if (session?.viewer === this) leave();
       this.querySelectorAll('video').forEach(video => {video.pause(); video.removeAttribute('src'); video.load();});
       this.suspended = true;
     }

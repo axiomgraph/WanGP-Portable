@@ -1,4 +1,6 @@
-from shared.utils.phase_progress import text_encoding_progress, generation_progress, set_phase_status
+from functools import partial
+from shared.utils.layerwise_encoding import encode_together
+from shared.utils.phase_progress import generation_progress, set_phase_status
 import math
 import os
 import sys
@@ -42,9 +44,10 @@ class MagiVAE(Wan2_2_VAE):
     nothing, or left it to the decoder's table of frame sizes, which ignores the card)."""
     # TurboVAED (FP16), exact tiles (TurboVAED.decode_to_ram: each window by tiles with their halo, the whole-frame result within a
     # rounding): megapixels of a tile (clipped to the frame) and GiB above the weights (+ 10 %), measured at 1280x704 x 121; the
-    # length of the clip does not count (windows of 7 latent frames). Larger tiles are faster: 1280x704 x 121 in 8.1 s with tiles of
-    # 256 pixels, 7.0 s with 384, 6.6 s with 512, 5.6 s with 768 or 1024, 5.4 s whole (blended tiles of 256 before: 10.6 s).
-    TURBO_COSTS = {"weights": 0.2, "decode": [(0.0655, 1.6), (0.147, 2.83), (0.262, 4.62), (0.541, 8.2), (0.721, 10.8), (0.901, 14.3)]}
+    # length of the clip does not count (windows of 7 latent frames). Larger tiles are faster: 1280x704 x 121 in 5.3 s with tiles of
+    # 256 pixels, 4.3 s with 384, 4.1 s with 512, 3.3 s with 768 or 1024, 3.0 s whole (fused per-pixel norms and Triton temporal
+    # convolutions; 8.1 / 7.0 / 6.6 / 5.6 / 5.4 s and 1.45x these costs before).
+    TURBO_COSTS = {"weights": 0.2, "decode": [(0.0655, 1.16), (0.147, 1.97), (0.262, 3.15), (0.541, 5.43), (0.721, 7.24), (0.901, 9.88)]}
     turbo_tile = None  # pixels of a decoded tile (0: whole frames), chosen by get_VAE_tile_size; None: not chosen
 
     def get_VAE_tile_size(self, vae_config, device_mem_capacity, mixed_precision, output_height=None, output_width=None):
@@ -174,10 +177,9 @@ class MagiHumanTextEncoder:
     def encode(self, prompts):
         if isinstance(prompts, str):
             prompts = [prompts]
-        inputs = self.tokenizer(prompts, return_tensors="pt", padding=True).to(self.device)
-        with text_encoding_progress(self.model.encoder.layers, prompt_count=len(prompts)):
-            outputs = self.model(**inputs)
-        return outputs.last_hidden_state.to(self.dtype)
+        inputs = [self.tokenizer([prompt], return_tensors="pt", padding=True).to(self.device) for prompt in prompts]
+        outputs = encode_together([partial(self.model, **values) for values in inputs], self.model.encoder.layers)
+        return [output.last_hidden_state[0].to(self.dtype) for output in outputs]
 
 
 class MagiHumanModel:
@@ -339,8 +341,7 @@ class MagiHumanModel:
 
     def _encode_prompt(self, prompt, batch_size: int):
         prompts = self._normalize_prompt_batch(prompt, batch_size)
-        encode_fn = lambda prompt_batch: list(self.text_encoder.encode(prompt_batch))
-        encoded_prompts = self.text_encoder_cache.encode(encode_fn, prompts, device=self.device, parallel=True)
+        encoded_prompts = self.text_encoder_cache.encode(self.text_encoder.encode, prompts, device=self.device, parallel=True)
         embeddings = []
         prompt_lens = []
         for encoded_prompt in encoded_prompts:
@@ -659,15 +660,17 @@ class MagiHumanModel:
         generator.manual_seed(seed)
 
         prompt = alt_prompt or input_prompt
+        if self.base_model_type == "magi_human_distill":
+            guide_scale = 1.0
+            audio_cfg_scale = 1.0
+        need_cfg = float(guide_scale) != 1.0 or float(audio_cfg_scale) != 1.0 or (self.transformer2 is not None and self.sr_cfg_number == 2)
+        if need_cfg and (n_prompt or self._default_negative_prompt_embeds is None):  # both in one pass, the calls below read the cache
+            self.text_encoder_cache.encode(self.text_encoder.encode, [prompt, n_prompt or DEFAULT_NEGATIVE_PROMPT], parallel=True)
         prompt_embeds, prompt_len = self._encode_prompt(prompt, batch_size)
         if isinstance(prompt_len, int):
             prompt_lens = [prompt_len] * batch_size
         else:
             prompt_lens = [int(prompt_len)] * batch_size
-        if self.base_model_type == "magi_human_distill":
-            guide_scale = 1.0
-            audio_cfg_scale = 1.0
-        need_cfg = float(guide_scale) != 1.0 or float(audio_cfg_scale) != 1.0 or (self.transformer2 is not None and self.sr_cfg_number == 2)
         if need_cfg:
             uncond_prompt_embeds, uncond_prompt_lens = self._get_uncond_prompt(n_prompt)
         else:

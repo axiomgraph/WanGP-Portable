@@ -22,6 +22,7 @@ NEAR_COMPLETE = 4  # prompt passes over a bank with at most this many experts ou
 DEVICE_GROUPS = "device_groups" not in os.environ.get("WGP_INKLING2_DISABLE", "").split(",")  # prompt passes over a bank whose experts all have a GPU copy: groups built on the device (no host synchronization; the same bits); disabled, on the host
 DOORBELL = "host" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # the doorbell jobs of queue_forward, proven: the switch goes with the others at the end
 HIP = torch.version.hip is not None  # ROCm: host functions through the HIP runtime, no doorbell (shared.kernels.host_doorbell is NVIDIA-only)
+EXACT_PAIRS = "exact_pairs" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # the CPU's pairs with the GPU's arithmetic, read in their slots (ExpertFormat.exact_pairs), until proven
 COUNT_ON_GPU = "gpu_counts" not in os.environ.get("WGP_FN_DISABLE", "").split(",")  # doorbell-free passes count their routing on the device (else not at all)
 
 
@@ -78,7 +79,7 @@ class ExpertFormat:
 
     def tensors(self, experts, hidden, intermediate, gated=True, blocks=None):
         """Checkpoint name -> (shape, dtype) of a bank's tensors, in the order of the rows of the GPU pointer table. blocks: the scale
-        blocks of the two projections (None: the format's default)."""
+        blocks of the two projections (None: the format's default). Return None for an unsupported layout."""
         raise NotImplementedError
 
     def matches(self, tensors):
@@ -126,9 +127,32 @@ class ExpertFormat:
         the stream, which the GPU waits for."""
         return None
 
+    pair_column = 0  # exact_pairs(): the column of the GPU pointer table whose zero address marks an expert the CPU computes
+
+    def exact_pairs(self, bank, device):
+        """Whether a doorbell job of bank can return, for the pairs whose expert has no GPU copy, their weighted output rows computed with the GPU kernels' own
+        arithmetic (cpu_job(exact=True): a float32 [tokens * topk, hidden] result), which gpu_stage() reads in each pair's slot of its token's sum: a token's result
+        is then the one of a pass with every expert in VRAM, bit for bit, wherever its experts are computed."""
+        return False
+
+    def gpu_stage(self, bank, stage, x, ids, probabilities, pointers, out, mid, pairs=None):
+        """exact_pairs() formats: gpu_forward by stages, 1 the launch that fills mid, 2 the launch that writes out; pairs (stage 2): the CPU's rows of the pairs
+        without a GPU copy."""
+        raise NotImplementedError
+
+    def exact_doorbell(self, device):
+        """exact_pairs() formats whose exact jobs (cpu_job(exact=True)) are not run by doorbell()'s job function: (shared.kernels.host_doorbell, the address of
+        theirs). None: doorbell()'s."""
+        return None
+
     def count_pairs(self, ids, counts):
         """Graph-safe: counts[expert] += the (token, slot) pairs of ids (int32 [tokens, topk], -1: none) routed to it, on the device (int32 counts at a fixed address, which graphs
         read in place as the pointer table). Formats whose kernels cannot do it leave the counts unchanged."""
+
+    def fused_pass(self, bank, device, tokens, topk):
+        """Whether gpu_forward takes, for a pass of tokens rows of bank with every expert in VRAM, counts= (int32 [experts]: the pairs of the routing, counted by its
+        kernels as count_pairs does) and fused= (work of the caller that its kernels do themselves, an object of the format: see its gpu_forward)."""
+        return False
 
     def gpu_pass_supported(self, device):
         """Whether gpu_pass() runs on this device."""
@@ -152,6 +176,11 @@ class ExpertFormat:
         intermediate] weights of one expert (name -> tensor), as applied to unrotated activations."""
         raise NotImplementedError
 
+    def dequantize_experts(self, bank, pointers, experts):
+        """For the passes of banks with dense_pass: BF16 gate and up [n, hidden, intermediate] and down [n, intermediate, hidden] weights
+        of the experts (int64 [n] on the device) whose tensors' addresses the pointer table gives, as applied to unrotated activations."""
+        raise NotImplementedError
+
 
 def _formats():
     from . import quant_router
@@ -169,7 +198,8 @@ class _DoorbellJob:
     def __init__(self, bank, tokens, topk, count, kernels, function, device):
         from . import mapped
         offset = -(-count * 4 // 64) * 64
-        rows_offset = offset + -(-tokens * bank.hidden * 4 // 64) * 64
+        exact = bool(getattr(bank, "exact_pairs", False))  # the result holds a row per pair (ExpertFormat.exact_pairs)
+        rows_offset = offset + -(-tokens * (topk if exact else 1) * bank.hidden * 4 // 64) * 64
         self.kernels = kernels
         self.host, view = mapped.empty(rows_offset + 8 * (self.DONE + 1), device, "experts")
         self.payload, self.result = view[:count * 4].view(torch.int32), view[offset:rows_offset].view(torch.float32)
@@ -178,7 +208,7 @@ class _DoorbellJob:
         rows[0] = -1  # an early share: no rows published yet
         self.share = None if bank.cpu_share is None else (bank.gpu_share, view[rows_offset:].view(torch.int64), bank.share_early)
         self.job, _ = bank.format.cpu_job(bank, self.host.data_ptr(), bank.resident_flags.data_ptr(), self.host.data_ptr() + offset, tokens, topk, cpu_threads(bank.format), bank.cpu_share,
-                                          self.host.data_ptr() + rows_offset if bank.cpu_share is not None else 0)
+                                          self.host.data_ptr() + rows_offset if bank.cpu_share is not None else 0, **({"exact": True} if exact else {}))
         self.ticket = kernels.register(device, function, None, self.job)
 
     def close(self):
@@ -228,7 +258,7 @@ def _share_pool():
     return _share_thread
 
 
-ACTIVATIONS = ("swiglu", "relu2", "swiglu_softcap")
+ACTIVATIONS = ("swiglu", "relu2", "swiglu_softcap", "swiglu7")
 TRITON_PAIRS = 64  # eager calls of more (token, slot) pairs compute their resident experts with the PyTorch path
 STREAMED_GROUP_BYTES = 512 << 20  # experts without a GPU copy uploaded together for a pass of many rows
 RESIDENT_LAUNCH = 128  # experts of a pass of many rows computed together: their scratch stays in the GPU's L2 (5-10% at 8K tokens on a 5090)
@@ -236,12 +266,14 @@ RESIDENT_LAUNCH = 128  # experts of a pass of many rows computed together: their
 
 class RoutedExperts(ExpertBank):
     """Routed experts: SwiGLU (activation "swiglu", input projection = gate and up rows), SwiGLU with soft caps ("swiglu_softcap":
-    softcap(gate, caps[0]) * sigmoid(gate) * softcap(up, caps[1]), softcap(v, c) = c * tanh(v / c)) or squared ReLU without a gate ("relu2").
+    softcap(gate, caps[0]) * sigmoid(gate) * softcap(up, caps[1]), softcap(v, c) = c * tanh(v / c)), clamped SwiGLU ("swiglu7", GPT-OSS:
+    gate clamped at 7, up at +-7, gate * sigmoid(1.702 gate) * (up + 1)) or squared ReLU without a gate ("relu2").
     Pageable CPU storage in their checkpoint format, plus optional GPU copies. The format is that of the loaded checkpoint tensors (its
     scale blocks read from their shapes), or the registered format named at construction (the bank's tensors are then allocated on
     device, with the given scale blocks or the format's default)."""
     tail_rank = 0  # above 0, in a decoding pass: an expert out of VRAM that no token routes above this rank is left out (formats that support it): faster, less precise
     TAIL_WINDOW = 16  # the most rows of a pass it concerns: prompts are read whole
+    native_prefill_rows = None  # set by a model whose checkpoint quantizes the activations of its NVFP4 / MXFP8 experts: prompt passes beyond this many rows on LightX2V's block-scaled kernels (shared.kernels.expert_rows_native)
     def __init__(self, num_experts, hidden, intermediate, *, activation="swiglu", caps=None, format=None, blocks=None, device="cpu", use_triton=False):
         super().__init__(num_experts, ())
         if activation not in ACTIVATIONS:
@@ -251,10 +283,15 @@ class RoutedExperts(ExpertBank):
         self.hidden, self.intermediate, self.activation, self.gated = hidden, intermediate, activation, activation != "relu2"
         self.caps = None if caps is None else (float(caps[0]), float(caps[1]))
         self.use_triton = use_triton
+        self.exact_pairs = None  # whether its doorbell jobs return rows per pair (ExpertFormat.exact_pairs), known at the first one
         self.format, self.rotation, self.blocks = None, 0, None
         # Eager CUDA calls of at least this many (token, slot) pairs (prompt processing) run every selected expert on the GPU, copied
         # over the bus when it has no GPU copy (_streamed_forward); None keeps them on the CPU kernels. Set by the model.
         self.streamed_pairs = None
+        # Set by the model: those passes run on BF16 weights its format dequantizes (format.dequantize_experts) through the fused kernels of shared.kernels.expert_dense_triton,
+        # each expert's weights read once per tile of rows instead of once per pair: passes of tens of thousands of rows per expert (a diffusion transformer's MoE layers),
+        # and formats without kernels of their own for the activation.
+        self.dense_pass = False
         self._pointer_table = None
         self._pointer_version = -1
         self._jobs = {}  # tokens -> (host job, host function, pinned payload, pinned result) of queue_forward, at fixed addresses for graph replays
@@ -266,21 +303,23 @@ class RoutedExperts(ExpertBank):
             self._set_format(format, device, blocks)
 
     def _set_format(self, format, device, blocks):
+        declared = format.tensors(self.num_experts, self.hidden, self.intermediate, self.gated, blocks)
+        if declared is None:
+            raise ValueError(f"{format.name} does not support {self.activation} experts")
         for name in self.expert_tensor_names:
             del self._buffers[name]
-        declared = format.tensors(self.num_experts, self.hidden, self.intermediate, self.gated, blocks)
         for name, (shape, dtype) in declared.items():
             self.register_buffer(name, torch.empty(shape, dtype=dtype, device=device))
         self.expert_tensor_names, self.format = tuple(declared), format
         self.reports_usage = format.reports_usage
-        self.blocks = format.blocks(self.hidden, self.intermediate, {name: getattr(self, name) for name in declared})
+        self.blocks = tuple(blocks) if blocks is not None else format.blocks(self.hidden, self.intermediate, {name: getattr(self, name) for name in declared})  # given blocks: those of the checkpoint tensors
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
         if (group := state_dict.pop(prefix + "convrot_group_size", None)) is not None:
             self.rotation = int(group.item())
         for format in _formats():
             names = format.tensors(self.num_experts, self.hidden, self.intermediate, self.gated)
-            if all(prefix + name in state_dict for name in names) and format.matches({name: state_dict[prefix + name] for name in names}):
+            if names is not None and all(prefix + name in state_dict for name in names) and format.matches({name: state_dict[prefix + name] for name in names}):
                 blocks = format.blocks(self.hidden, self.intermediate, {name: state_dict[prefix + name] for name in names})
                 if format is not self.format or blocks != self.blocks:
                     self._set_format(format, "meta", blocks)
@@ -294,6 +333,9 @@ class RoutedExperts(ExpertBank):
         if not self.gated:
             return F.relu(hidden).square()
         gate, up = hidden.chunk(2, dim=-1)
+        if self.activation == "swiglu7":
+            gate, up = gate.clamp(max=7.0), up.clamp(min=-7.0, max=7.0)
+            return gate * torch.sigmoid(1.702 * gate) * (up + 1)
         if self.caps is None:
             return F.silu(gate) * up
         return torch.tanh(gate / self.caps[0]) * self.caps[0] * torch.sigmoid(gate) * (torch.tanh(up / self.caps[1]) * self.caps[1])
@@ -314,30 +356,54 @@ class RoutedExperts(ExpertBank):
                 job.close()
             self._doorbell_jobs.clear()
 
-    def queue_forward(self, x, topk_ids, topk_weights, packed=None, meanwhile=None):
+    def fused_pass(self, device, tokens, topk):
+        """Whether queue_forward takes fused= for a pass of tokens rows on device: every expert in VRAM and computed there (nothing asked of the CPU), by kernels of the
+        format that take it (ExpertFormat.fused_pass)."""
+        return bool(self._resident_pass(device) and self.format.fused_pass(self, device, tokens, topk))
+
+    def _resident_pass(self, device):
+        return ((DOORBELL and self.use_triton and self.format.doorbell(device) is not None or HIP and self.use_triton) and self.doorbell_free and self._residency is not None
+                and self._residency().complete())
+
+    def queue_forward(self, x, topk_ids, topk_weights, packed=None, meanwhile=None, fused=None):
         """Graph-safe forward on the current CUDA stream, so a captured graph replays the whole call without returning to Python: the CPU computes the selected experts in a job asked for by a kernel (the format's
         doorbell()), or else in a host function queued between the copy of the routing payload to pinned memory and the copy of its result back. With the Triton backend, the experts having GPU copies are computed
         on the GPU instead, beside the CPU job; a placement change releases the graphs that read these copies. Failures are reported by raise_job_errors() once the stream has been synchronized.
-        meanwhile: called once the CPU has its request and the GPU its experts, before the wait for the answer: what the caller queues there runs while the CPU works."""
+        meanwhile: called once the CPU has its request and the GPU its experts, before the wait for the answer: what the caller queues there runs while the CPU works.
+        fused: for a pass fused_pass() accepts, what the caller leaves to the format's kernels (see its gpu_forward); x is then given to them as it is and the float32 result
+        returned as they leave it."""
         shape = x.shape
         x = x.reshape(-1, self.hidden).contiguous()
         tokens, topk = topk_ids.shape
         doorbell = self.format.doorbell(x.device) if DOORBELL and self.use_triton else None
-        if (doorbell is not None or HIP and self.use_triton) and self.doorbell_free and self._residency is not None and self._residency().complete():
+        if self._resident_pass(x.device):
             # every expert in VRAM (experts.complete_residencies keys the graphs on it): the job would compute nothing and answer without a result
             output = torch.empty(tokens, self.hidden, dtype=torch.float32, device=x.device)
-            mid = torch.empty(tokens * topk, self.intermediate, dtype=torch.float32, device=x.device)
             topk_ids = topk_ids.contiguous()
+            # the routing the job would have counted, on the device: the placement still follows it (Residency.fold_counts)
+            counts = self._residency().counter(self) if self.reports_usage and COUNT_ON_GPU else None
+            if fused is not None:
+                self.format.gpu_forward(self, x, topk_ids, topk_weights.contiguous(), self._pointers(x.device), out=output, counts=counts, fused=fused)
+                if meanwhile is not None:
+                    meanwhile()
+                return output
+            mid = torch.empty(tokens * topk, self.intermediate, dtype=torch.float32, device=x.device)
             self.format.gpu_forward(self, x, topk_ids, topk_weights.contiguous(), self._pointers(x.device), out=output, mid=mid)
-            if self.reports_usage and COUNT_ON_GPU:  # the routing the job would have counted, on the device: the placement still follows it (Residency.fold_counts)
-                self.format.count_pairs(topk_ids, self._residency().counter(self))
+            if counts is not None:
+                self.format.count_pairs(topk_ids, counts)
             if meanwhile is not None:
                 meanwhile()
             return output.to(dtype=x.dtype).reshape(shape)
+        if fused is not None:
+            raise RuntimeError("queue_forward: fused work asked of a pass that fused_pass() does not accept")
         if doorbell is not None:
             # the CPU works beside the GPU's experts of this layer: asked for first, its result joined after them
             kernels, function = doorbell
             pointers = self._pointers(x.device) if self._resident or self.gpu_branch else None  # before the job: the share comes with the table
+            if self.exact_pairs is None:
+                self.exact_pairs = EXACT_PAIRS and self.cpu_share is None and bool(self.format.exact_pairs(self, x.device))
+            if self.exact_pairs:
+                kernels, function = self.format.exact_doorbell(x.device) or doorbell
             job = self._doorbell_jobs.get(tokens)
             if job is None:
                 job = self._doorbell_jobs[tokens] = _DoorbellJob(self, tokens, topk, tokens * (self.hidden + 2 * topk), kernels, function, x.device)
@@ -346,6 +412,19 @@ class RoutedExperts(ExpertBank):
                 kernels.ask_parts(x, topk_weights, topk_ids, job.payload, job.ticket)  # as pack() lays them out
             else:
                 kernels.ask(self.pack(x, topk_ids, topk_weights) if packed is None else packed, job.payload, job.ticket)
+            if self.exact_pairs:
+                # the CPU computes its pairs with the GPU's arithmetic and the GPU reads each one in its slot of its token's sum: the result of a pass with every
+                # expert in VRAM, whatever the placement. The GPU's gate and up rows run beside the job; its down rows wait for the job's pairs.
+                pointers = self._pointers(x.device)
+                output = torch.empty(tokens, self.hidden, dtype=torch.float32, device=x.device)
+                mid = torch.empty(tokens * topk, self.intermediate, dtype=torch.float32, device=x.device)
+                pairs = torch.empty(tokens * topk, self.hidden, dtype=torch.float32, device=x.device)
+                self.format.gpu_stage(self, 1, x, topk_ids, topk_weights, pointers, output, mid)
+                if meanwhile is not None:
+                    meanwhile()
+                kernels.wait_pairs(job.ticket, job.result, pairs, topk_ids, pointers, self.format.pair_column)
+                self.format.gpu_stage(self, 2, x, topk_ids, topk_weights, pointers, output, mid, pairs)
+                return output.to(dtype=x.dtype).reshape(shape)
             if pointers is not None:
                 output = torch.empty(tokens, self.hidden, dtype=torch.float32, device=x.device)
                 mid = torch.empty(tokens * topk, self.intermediate, dtype=torch.float32, device=x.device)
@@ -410,41 +489,46 @@ class RoutedExperts(ExpertBank):
             self._pointer_table[old] = 0
             self._pointer_version = self.residency_version
 
+    def _stream_batches(self, stream, batches, wanted=None, run=None):
+        """Batches of the stream waited for and released one after the other, in their order: a lane issues a batch only once the one a ring's length before it is released
+        (waiting for all of them first never ends once they outnumber its regions). run(table) reads the wanted experts of each batch holding some."""
+        for batch in batches:
+            stream.wait(batch)  # also before a release that reads nothing: the region's next transfer must follow this one
+            if run is not None and wanted[batch.experts].any():
+                run(stream.addresses(self, [batch], wanted))
+            stream.release(batch)
+
     def _ring_forward(self, stream, x, ids, weights):
         """A pass of many rows whose experts out of VRAM arrive through the stream of the model's Residency: the experts having a GPU copy run first, then the others by batches as they land. None if the format's kernels cannot take it."""
-        if self._flags.all():
+        if self.dense_pass and stream.ahead:
+            return self._dense_ring_forward(stream, x, ids, weights)
+        if self._flags.all() and not self.dense_pass:
             from shared.kernels import expert_rows_native
-            if expert_rows_native.eligible(self, x):  # prompt passes on Blackwell's block-scaled tensor cores (opt-in: WGP_INKLING2_ENABLE=fp4_prefill)
+            if expert_rows_native.eligible(self, x):  # prompt passes on Blackwell's block-scaled tensor cores (the model's banks or opt-in: shared.kernels.expert_rows_native)
                 with self.lease():
-                    out = expert_rows_native.forward(self.format.kind, x, ids, weights, self._pointers(x.device), self.caps)
+                    out = expert_rows_native.forward(self.format.kind, x, ids, weights, self._pointers(x.device), self.caps, self.intermediate)
+                    self._stream_batches(stream, stream.take(self, np.zeros(self.num_experts, dtype=bool)))  # those planned for this bank (sent ahead): read by nothing now, they still pass through the ring
                 if self.reports_usage:
-                    self.add_device_usage(torch.bincount(ids.reshape(-1).long(), minlength=self.num_experts))
+                    # counted without reading anything back (torch.bincount reads the largest id: the host then waits for the GPU at every layer of the pass)
+                    flat = ids.reshape(-1).long()
+                    self.add_device_usage(torch.zeros(self.num_experts, dtype=torch.int64, device=flat.device).scatter_add_(0, flat, torch.ones_like(flat)))
                 return out
-        if DEVICE_GROUPS and getattr(self.format, "kind", None) is not None and np.count_nonzero(self._flags == 0) <= NEAR_COMPLETE:
+        if DEVICE_GROUPS and not self.dense_pass and getattr(self.format, "kind", None) is not None and np.count_nonzero(self._flags == 0) <= NEAR_COMPLETE:
             # the routing stays on the device: the experts with a GPU copy are read in place, the few others stream whole (whatever the routing: no host round trip) and a second launch computes their pairs
             from shared.kernels import prefill_fused_triton
             if self.format.gpu_pass_supported(x.device):  # the grouped kernels of DeviceGroupedPass
                 with self.lease():
-                    missing = np.flatnonzero(self._flags == 0)
-                    batches = []
-                    if len(missing):
-                        wanted = np.zeros(self.num_experts, dtype=bool)
-                        wanted[missing] = True
-                        batches = stream.take(self, wanted)  # (no routing given: no CPU share)
-                        covered = np.zeros(self.num_experts, dtype=bool)
-                        for batch in batches:
-                            covered[batch.experts] = True
-                        if not covered[missing].all():
-                            raise RuntimeError(f"The expert stream left out experts {missing[~covered[missing]].tolist()} of a bank")
+                    wanted = self._flags == 0
+                    # even with none missing: the batches planned for this bank (sent ahead, whole once started) pass through the ring in their order (no routing given: no CPU share)
+                    batches = stream.take(self, wanted)
+                    covered = np.zeros(self.num_experts, dtype=bool)
+                    for batch in batches:
+                        covered[batch.experts] = True
+                    if not covered[wanted].all():
+                        raise RuntimeError(f"The expert stream left out experts {np.flatnonzero(wanted & ~covered).tolist()} of a bank")
                     job = prefill_fused_triton.DeviceGroupedPass(self.format.kind, x, ids, weights, self.intermediate, self.num_experts, self.caps)
                     counts = job.run(prefill_fused_triton.padded_pointers(self._pointers(x.device)))
-                    if batches:
-                        table = stream.addresses(self, batches)
-                        for batch in batches:
-                            stream.wait(batch)
-                        job.run(prefill_fused_triton.padded_pointers(table))
-                        for batch in batches:
-                            stream.release(batch)
+                    self._stream_batches(stream, batches, wanted, lambda table: job.run(prefill_fused_triton.padded_pointers(table)))  # a run per batch holding missing experts, those only
                     if self.reports_usage:
                         self.add_device_usage(counts)
                     return job.finish()
@@ -465,7 +549,7 @@ class RoutedExperts(ExpertBank):
             lanes = [batch.experts[routed[batch.experts]] for batch in batches]
             late = np.nonzero(routed & ~placed & ~planned)[0]  # lost their GPU copy since the plan, under memory pressure
             resident = np.nonzero(placed)[0]
-            job = self.format.gpu_pass(self, x, host_ids, weights, np.concatenate((resident, *lanes, late)), zero=share is not None)
+            job = self._pass(x, host_ids, weights, np.concatenate((resident, *lanes, late)), zero=share is not None, ids=ids)
             if self.reports_usage:
                 self._usage += counts.astype(np.uint32)
                 self._residency().adapt_due = True
@@ -528,6 +612,11 @@ class RoutedExperts(ExpertBank):
         residency = None if self._residency is None else self._residency()
         if residency is not None and residency.stream is not None:
             return self._ring_forward(residency.stream, x, ids, weights)
+        if torch.cuda.is_current_stream_capturing() and self._flags.all() and not self.dense_pass:
+            from shared.kernels import expert_rows_native
+            if expert_rows_native.eligible(self, x):  # the kernels the same pass run eagerly takes (_ring_forward): a graph gives its bits; its routing is not counted
+                with self.lease():
+                    return expert_rows_native.forward(self.format.kind, x, ids, weights, self._pointers(device), self.caps, self.intermediate)
         if torch.cuda.is_current_stream_capturing() and DEVICE_GROUPS and self._flags.all() and getattr(self.format, "kind", None) is not None and self.format.gpu_pass_supported(device):
             # a prompt pass recorded in a graph (every expert in VRAM): the device grouping; its routing is not counted (a replay would count nothing)
             from shared.kernels import prefill_fused_triton
@@ -537,6 +626,8 @@ class RoutedExperts(ExpertBank):
                 return job.finish()
         if self.reports_usage:
             self.add_usage(ids)
+        if self.dense_pass:
+            return self._dense_forward(x, ids, weights)
         out = self.format.gpu_forward(self, x, ids, weights, self._pointers(device))
         with self.lease() as resident:
             missing = [expert for expert in torch.unique(ids).tolist() if expert not in resident]
@@ -553,6 +644,63 @@ class RoutedExperts(ExpertBank):
             out = out.add_(self.format.gpu_forward(self, x, ids, weights, table))
             sources = copies = None
         return out
+
+    def _pass(self, x, host_ids, weights, order, zero=False, ids=None):
+        """A pass of many rows of the format (format.gpu_pass), or with dense_pass the dense pass of shared.kernels.expert_dense_triton (on the device routing ids)."""
+        if self.dense_pass:
+            from shared.kernels import expert_dense_triton
+            return expert_dense_triton.DequantizedPass(self, x, ids, weights, order)
+        return self.format.gpu_pass(self, x, host_ids, weights, order, zero=zero)
+
+    def _dense_ring_forward(self, stream, x, ids, weights):
+        """The dense pass of a stream planned ahead (passes of many rows, which route every expert): the experts having a GPU copy, then the
+        batches as they land, the routing kept on the device: no host round trip, the GPU never waits for the host between bank calls."""
+        with self.lease():
+            batches = stream.take(self, np.ones(self.num_experts, dtype=bool))
+            planned = np.zeros(self.num_experts, dtype=bool)
+            for batch in batches:
+                planned[batch.experts] = True
+            resident, late = np.nonzero((self._flags != 0) & ~planned)[0], np.nonzero((self._flags == 0) & ~planned)[0]  # late: lost its GPU copy since the plan
+            lanes = [batch.experts for batch in batches]
+            job = self._pass(x, None, weights, np.concatenate((resident, *lanes, late)), ids=ids)
+            job.run(self._pointers(x.device), 0, len(resident))
+            start = len(resident)
+            table = stream.addresses(self, batches)
+            for batch, lane in zip(batches, lanes):
+                stream.wait(batch)
+                job.run(table, start, start + len(lane))
+                stream.release(batch)
+                start += len(lane)
+            if len(late):
+                names = self.expert_tensor_names
+                copies = [[getattr(self, name)[expert].to(x.device) for name in names] for expert in late.tolist()]
+                table = torch.zeros(self.num_experts, len(names), dtype=torch.int64, device=x.device)
+                table[torch.from_numpy(late).to(x.device)] = torch.tensor([[tensor.data_ptr() for tensor in tensors] for tensors in copies], dtype=torch.int64, device=x.device)
+                job.run(table, start, start + len(late))
+                copies = None
+            return job.finish()
+
+    def _dense_forward(self, x, ids, weights):
+        """The dense pass without a stream: the experts having a GPU copy, then the others, uploaded by groups for this pass and released."""
+        device, names = x.device, self.expert_tensor_names
+        host_ids = ids.to("cpu")
+        flat = host_ids.numpy().ravel()
+        routed = np.bincount(flat[flat >= 0], minlength=self.num_experts) > 0
+        with self.lease():
+            resident, missing = np.nonzero(routed & (self._flags != 0))[0], np.nonzero(routed & (self._flags == 0))[0]
+            job = self._pass(x, host_ids, weights, np.concatenate((resident, missing)), ids=ids)
+            job.run(self._pointers(device), 0, len(resident))
+            group = max(1, STREAMED_GROUP_BYTES // self.expert_nbytes)
+            for start in range(0, len(missing), group):
+                batch = missing[start:start + group].tolist()
+                sources = [getattr(self, name)[expert] for expert in batch for name in names]
+                prefetch_ranges(cold_ranges([(tensor.data_ptr(), tensor.numel() * tensor.element_size()) for tensor in sources]))
+                copies = [tensor.to(device) for tensor in sources]
+                table = torch.zeros(self.num_experts, len(names), dtype=torch.int64, device=device)
+                table[torch.tensor(batch, device=device)] = torch.tensor([tensor.data_ptr() for tensor in copies], dtype=torch.int64, device=device).view(len(batch), len(names))
+                job.run(table, len(resident) + start, len(resident) + start + len(batch))
+                sources = copies = table = None
+            return job.finish()
 
     def _streamed_forward(self, x, ids, weights):
         """Passes of many rows (prompt processing) on CUDA: every selected expert runs on the GPU for all its rows, its resident copy or
@@ -589,6 +737,18 @@ class RoutedExperts(ExpertBank):
             if job.status:
                 status, job.status = job.status, 0
                 raise RuntimeError(f"CPU expert kernel failed ({status})")
+
+    def graph_pointer_tables(self):
+        # Warmup prepares these tables. Elastic moves update their contents in place;
+        # replacing a placement or releasing its execution state clears its graphs.
+        if self.gpu_branch:
+            residency = self._residency()
+            if residency.table is not None:
+                yield residency.table_views[self]
+        elif self._pointer_table is not None:
+            yield self._pointer_table
+        if self.gpu_share is not None:
+            yield self.gpu_share
 
     def _pointers(self, device):
         if self.gpu_branch:

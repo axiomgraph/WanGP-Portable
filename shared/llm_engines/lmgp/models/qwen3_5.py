@@ -84,9 +84,10 @@ from ..layers.layernorm import RMSNorm
 from shared.kernels import bf16_bits
 from ..layers.linear import ColumnParallelLinear, RowParallelLinear
 from ..utils.context import get_context
+from .base import LMEngineModel
 from mmgp import cuda_graphs, runtime as mmgp_runtime
 from gguf import GGMLQuantizationType
-from shared.qtypes.gguf import GGUFWeightTensor
+from shared.qtypes.gguf import GGUFWeightTensor, branch_safe
 
 _CU_SEQLENS_CACHE: dict[tuple[tuple[int, ...], str], torch.Tensor] = {}
 _MROPE_FREQ_CACHE: dict[tuple[str, int, int, float], torch.Tensor] = {}
@@ -129,24 +130,18 @@ def _build_cu_seqlens(lengths: list[int], device: torch.device) -> torch.Tensor:
     return cached
 
 
-def _build_mrope_freq_cache(
-    device: torch.device,
-    max_position: int,
-    rotary_dim: int,
-    rope_theta: float,
-) -> torch.Tensor:
-    cache_key = (str(device), int(max_position), int(rotary_dim), float(rope_theta))
-    cached = _MROPE_FREQ_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
+def _build_mrope_freq_cache(device: torch.device, max_position: int, rotary_dim: int, rope_theta: float, *, cache=None) -> torch.Tensor:
+    if cache is None:
+        cache = _MROPE_FREQ_CACHE  # eager calls outside runtime preparation
+    key = (str(device), max_position, rotary_dim, rope_theta)
+    if key in cache:
+        return cache[key]
     inv_freq = 1.0 / (
         rope_theta ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32, device=device) / rotary_dim)
     )
     positions = torch.arange(max_position, dtype=torch.float32, device=device)
-    cached = torch.einsum("i,j->ij", positions, inv_freq)
-    _MROPE_FREQ_CACHE[cache_key] = cached
-    return cached
+    table = cache[key] = torch.einsum("i,j->ij", positions, inv_freq)
+    return table
 
 
 def _interleave_axis_halves(tensor: torch.Tensor, dim: int) -> torch.Tensor:
@@ -324,6 +319,7 @@ def _branches(owner, hidden_states, *projections):
     if not (_BRANCHES and owner is not None and hidden_states.is_cuda and hidden_states.numel() // hidden_states.shape[-1] <= _BRANCH_ROWS_MAX
             and torch.cuda.is_current_stream_capturing()
             and all(isinstance(projection.weight, GGUFWeightTensor) and projection.weight._tensor_type != GGMLQuantizationType.Q8_0 for projection in projections)
+            and branch_safe(projections, hidden_states)  # MMVQ only: MMQ products side by side would share llama.cpp's scratch arena
             and mmgp_runtime.weights_resident(owner())):
         return [projection(hidden_states) for projection in projections]
     main = torch.cuda.current_stream(hidden_states.device)
@@ -645,18 +641,27 @@ class Qwen3_5TextRotaryEmbedding(nn.Module):
         self._freq_cache = None
 
     def prepare_sequence_state(self, max_batch_size: int, device: torch.device, dtype: torch.dtype):
-        # the table the decoding graphs read, made before their capture and held as engine state while the runtime lives
-        self._freq_cache = _build_mrope_freq_cache(device, max_position=self.max_position_embeddings, rotary_dim=self.rotary_dim, rope_theta=self.rope_theta)
+        self.prepare_shared_sequence_state(device, {})
+
+    def prepare_shared_sequence_state(self, device, tables, max_positions=None):
+        # The target and drafter share this table within one runner's suspendable pool; max_positions: the most positions a sequence of the runner reaches
+        # (its context and its drafts), else the model's: a 64K context of a model of 1M positions keeps 1/16 of the table
+        positions = self.max_position_embeddings if max_positions is None else min(self.max_position_embeddings, int(max_positions))
+        self._freq_cache = _build_mrope_freq_cache(device, positions, self.rotary_dim, self.rope_theta, cache=tables)
+
+    @property
+    def table_positions(self):
+        """The positions of the registered table (the model's before the runner prepares one)."""
+        return self.max_position_embeddings if self._freq_cache is None else self._freq_cache.shape[0]
 
     def release_sequence_state(self):
         self._freq_cache = None
 
     def freq_table(self, device, max_position):
-        """The engine's registered table when it covers max_position: the shared cache may have been cleared since (an engine closed while
-        another was prepared) and a new table there is no state of the graphs, which would read it at an address they do not know."""
+        """Use the registered table at its captured address, or the eager cache for positions outside it."""
         table = self._freq_cache
         if table is None or table.device != device or table.shape[0] < max_position:
-            table = _build_mrope_freq_cache(device, max_position=max_position, rotary_dim=self.rotary_dim, rope_theta=self.rope_theta)
+            table = _build_mrope_freq_cache(device, max_position, self.rotary_dim, self.rope_theta)
         return table
 
     def apply_interleaved_mrope(self, freqs: torch.Tensor) -> torch.Tensor:
@@ -672,7 +677,7 @@ class Qwen3_5TextRotaryEmbedding(nn.Module):
             position_ids = position_ids.unsqueeze(0)
         if position_ids.ndim == 2:
             position_ids = position_ids[None, ...].expand(3, position_ids.shape[0], -1)
-        max_position = self.max_position_embeddings
+        max_position = self.table_positions
         if not (position_ids.is_cuda and torch.cuda.is_current_stream_capturing()):
             max_position = max(max_position, int(position_ids.max().item()) + 1)
         freq_cache = self.freq_table(position_ids.device, max_position)
@@ -1664,7 +1669,7 @@ class Qwen3_5Block(nn.Module):
         return hidden_states, residual
 
 
-class Qwen3_5ForCausalLM(nn.Module):
+class Qwen3_5ForCausalLM(LMEngineModel):
     _lm_engine_tower_prefix = "blk."  # the blocks MMGP streams: the engine's own graphs read the rest of the model
 
     def __init__(self, config) -> None:
