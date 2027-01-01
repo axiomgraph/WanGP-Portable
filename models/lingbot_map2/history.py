@@ -5,7 +5,7 @@ from contextlib import ExitStack
 import torch
 from mmgp import runtime
 
-from shared import attention_kit
+from shared import attention_kit, kv_history
 
 PREFIX = 8
 WINDOW = 64
@@ -55,11 +55,7 @@ def patch_ranges(start, patches):
         yield slice(0, prefix * patches)
     first = max(PREFIX, start - WINDOW + 1)
     if first < start:
-        slot = (first - PREFIX) % PAST_WINDOW
-        before_wrap = min(start - first, PAST_WINDOW - slot)
-        yield slice((PREFIX + slot) * patches, (PREFIX + slot + before_wrap) * patches)
-        if first + before_wrap < start:
-            yield slice(PREFIX * patches, (PREFIX + start - first - before_wrap) * patches)
+        yield from kv_history.spans(first - PREFIX, start - first, PAST_WINDOW, PREFIX * patches, patches)
 
 
 class StreamHistory:
@@ -76,7 +72,7 @@ class StreamHistory:
             return
         model, device, capacity, patches = self.model, self.device, self.capacity, self.patches
         def shapes(rows):
-            return [((rows, 16, 64), torch.int8), ((rows, 16, 64 // attention_kit.GROUP), torch.float16)] * 2
+            return kv_history.plane_shapes(rows, 16, 64, torch.bfloat16, "int8")
         blocks = model.aggregator.global_blocks
         with ExitStack() as setup:
             # A streamed block reads the large patch bank once for the whole group of arrivals.
@@ -126,12 +122,15 @@ class StreamHistory:
         past = sum(r.stop - r.start for r in ranges)
         patch_bank, special_bank = self.patch.get(layer), self.special.get(layer)
 
-        def join(which, current, head_range):
+        @attention_kit.rolling_prefix
+        def join(which, current, head_range, *, pack=None):
             heads = slice(head_range.start, head_range.stop)
             bank_index = 2 * (which - 1)
             p, ps = patch_bank[bank_index:bank_index + 2]
             s, ss = special_bank[bank_index:bank_index + 2]
-            if start:
+            joined = attention_kit.join_history(current, head_range, (p, ps), ranges,
+                                                extra=(s[:special_rows.start], ss[:special_rows.start]), insert=past + added, pack=pack) if start else current
+            if joined is None:
                 joined = current.new_empty(1, past + added + special_rows.stop, *current.shape[2:])
                 offset = 0
                 for rows in ranges:
@@ -143,8 +142,6 @@ class StreamHistory:
                 attention_kit.dequantize_q8_into(joined[:, offset:offset + special_rows.start],
                                                 s[None, :special_rows.start, heads], ss[None, :special_rows.start, heads])
                 joined[:, offset + special_rows.start:].copy_(current[:, added:])
-            else:
-                joined = current
             if persistent:
                 attention_kit.quantize_q8_into(current[:, :added], p[None, patch_rows, heads], ps[None, patch_rows, heads])
                 attention_kit.quantize_q8_into(current[:, added:], s[None, special_rows, heads], ss[None, special_rows, heads])

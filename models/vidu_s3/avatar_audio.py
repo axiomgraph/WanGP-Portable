@@ -10,6 +10,7 @@ import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
+from mmgp import cuda_graphs, runtime
 
 AUDIO_RATE = 48000  # the DAC's sample rate (the driving audio is resampled to it)
 TOKEN_SAMPLES = 960  # DAC samples per token: 50 tokens a second
@@ -117,13 +118,30 @@ def chunk_audio(audio, chunks):
     return F.pad(audio[..., :target], (0, max(0, target - audio.shape[-1])))
 
 
+def _wav2vec_hidden(model, values):
+    # Transformers draws LayerDrop samples even during evaluation.
+    # Preserve the CUDA RNG stream without a default in the video loop.
+    with torch.device(values.device):
+        return model(values).last_hidden_state
+
+
+def _live_stage(model, values, method="forward"):
+    # Both encoders stay beside the video model when possible. Streamed weights must
+    # continue to use their normal hooks. Only capture the repeated half-second shape.
+    runtime.ensure_loaded(model)
+    if not runtime.weights_resident(model):
+        return model(values) if method == "forward" else method(model, values)
+    with cuda_graphs.scope():
+        return cuda_graphs.run(model, values, method=method)
+
+
 class AvatarAudio:
     """The audio conditioning of an Avatar video: the DAC latents and wav2vec2 features of the silent head and of each 0.5 s chunk."""
     def __init__(self, dac, wav2vec, extractor, device):
         self.dac, self.wav2vec, self.extractor, self.device = dac, wav2vec, extractor, device
 
     @torch.inference_mode()
-    def _speech(self, waveform):
+    def _speech(self, waveform, live=False):
         """wav2vec2 last hidden states (1, tokens, 768) of a (1, 2, samples) 48 kHz waveform at 50 tokens a second (as released: mono at 16
         kHz, padded just enough for the convolutions to give every token)."""
         mono = waveform.float().mean(dim=1)
@@ -141,7 +159,8 @@ class AvatarAudio:
             audio = F.pad(audio, (0, high - audio.shape[-1]))
         values = self.extractor([row.cpu().numpy() for row in audio], sampling_rate=SPEECH_RATE, return_tensors="pt").input_values
         weight = next(self.wav2vec.parameters())
-        hidden = self.wav2vec(values.to(self.device, weight.dtype)).last_hidden_state
+        values = values.to(self.device, weight.dtype)
+        hidden = _live_stage(self.wav2vec, values, _wav2vec_hidden) if live else _wav2vec_hidden(self.wav2vec, values)
         return hidden[:, :target]
 
     @torch.inference_mode()
@@ -163,7 +182,7 @@ class AvatarAudio:
         return torch.cat((latents, speech), dim=1)
 
 
-def live_audio_features(audio, wave, previous):
+def live_audio_features(audio, wave, previous, *, camera_tokens=None):
     """(tokens, 832) FP32 features of live audio, as the released live path: the head (previous None: wave, 1/6 s of silence, 8 tokens), then
     each 0.5 s chunk wave (1, 2, samples) with the DAC over the previous chunk's last OVERLAP_TOKENS and this one, wav2vec2 over both chunks,
     their last 25 tokens kept."""
@@ -171,11 +190,13 @@ def live_audio_features(audio, wave, previous):
         if previous is None:
             tokens, dac_wave, speech_wave = HEAD_TOKENS, wave, wave
         else:
-            tokens = CHUNK_TOKENS
+            tokens = CHUNK_TOKENS if camera_tokens is None else camera_tokens
             dac_wave = torch.cat((previous[..., -OVERLAP_TOKENS * TOKEN_SAMPLES:], wave), dim=-1)
             speech_wave = torch.cat((previous, wave), dim=-1)
-        latents = audio.dac(dac_wave.to(audio.device))[..., -tokens:]
-        speech = audio._speech(speech_wave).transpose(1, 2).float()[..., -tokens:]
+        regular = speech_wave.shape[-1] == 2 * CHUNK_SAMPLES or (camera_tokens is not None and previous is not None)
+        dac_wave = dac_wave.to(audio.device)
+        latents = (_live_stage(audio.dac, dac_wave) if regular else audio.dac(dac_wave))[..., -tokens:]
+        speech = audio._speech(speech_wave, live=regular).transpose(1, 2).float()[..., -tokens:]
         return torch.cat((latents, speech), dim=1)[0].T.contiguous()
 
 

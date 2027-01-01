@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 from shared.remote_llm import is_remote_engine, resolve_role_engine
 from shared.remote_llm.config import LM_ENGINE_ENHANCER_IDS
-from shared.utils.frame_scheduler import SLASH_BLOCK_RE, build_default_window_plan, build_frame_scheduler, fit_video_length, floor_frame_count
+from shared.utils.frame_scheduler import SLASH_BLOCK_RE, build_default_window_plan, build_frame_scheduler, fit_video_length, normalize_window_settings
 
 
 MULTI_IMAGE_PROMPT_ENHANCEMENT = True
@@ -165,6 +165,15 @@ def window_contexts(windows, image_start, image_end, image_refs, *, fps, window_
             end = ends[end_index]
             end_index += 1
         images, labels = ([control_image], ["Control Image"]) if control_image is not None else ([], [])
+        if picture_labels == "timeline":
+            # <Picture N> are the window's injected frames in time order, those of its overlap included, then the reference images:
+            # no picture stands for the continued frame, and times count from the window's first frame.
+            injected = sorted(position for position in last_injection if start_frame <= position <= end_frame)
+            entries = [(references[last_injection[position]], f"injected frame at {(position - start_frame) / fps:g}s") for position in injected]
+            entries += [(image, reference_name(ref_no, main_reference)) for ref_no, image in enumerate(references[len(positions):], len(positions) + 1)]
+            contexts.append(ImageContext(images + [image for image, _ in entries], labels + [f"<Picture {number}>: {label}" for number, (_, label) in enumerate(entries, 1)], window["frame_num"] / fps))
+            guide_start += window["frame_num"] - overlap - window["discard_last_frames"] - window["trim_last_frames"]
+            continue
         if picture_labels:
             # Label every image with the <Picture N> the model receives, in its order: start / continuation frame, end image,
             # injected frames by time, reference images. Frames inside the overlap belong to the continuation and are dropped.
@@ -239,12 +248,11 @@ def window_plan(prompts, inputs, model_def, *, fps, source_frames, has_start):
     minimum, step = model_def.get("frames_minimum", 5), model_def.get("frames_steps", 4)
     latent_size, offset = model_def.get("latent_size", step), model_def.get("frames_offset", 1)
     total_frames = fit_video_length(inputs["video_length"], minimum, latent_size, offset)
-    window_size = floor_frame_count(inputs["sliding_window_size"], minimum, latent_size, offset)
-    default_overlap = min(window_size - latent_size, inputs["sliding_window_overlap"])
+    window_size, overlap, discard, default_overlap = normalize_window_settings(
+        model_def, inputs["sliding_window_size"], inputs["sliding_window_overlap"], inputs["sliding_window_discard_last_frames"])
     defaults = model_def.get("sliding_window_defaults", {})
-    discard = inputs["sliding_window_discard_last_frames"]
     geometry = dict(minimum=minimum, step=step, frame_offset=offset, overlap_offset=defaults.get("overlap_offset", 1), max_overlap=defaults.get("overlap_max"), preserve_exact_output_frames=model_def.get("image_end_frame_position", False), output_frame_policy=model_def.get("frame_scheduler_output_policy"))
-    scheduler, error = build_frame_scheduler(prompts, total_frames=total_frames, fps=fps, window_size=window_size, default_overlap=inputs["sliding_window_overlap"], supported_model_commands=model_def.get("prompt_slash_commands", []), allow_new_shot="T" in model_def.get("image_prompt_types_allowed", ""), first_window_overlap_frames=source_frames, initial_shared_frames=int(source_frames > 0), discard_last_frames=discard, **geometry)
+    scheduler, error = build_frame_scheduler(prompts, total_frames=total_frames, fps=fps, window_size=window_size, default_overlap=overlap, supported_model_commands=model_def.get("prompt_slash_commands", []), allow_new_shot="T" in model_def.get("image_prompt_types_allowed", ""), first_window_overlap_frames=source_frames, initial_shared_frames=int(source_frames > 0), discard_last_frames=discard, **geometry)
     if error is not None:
         raise ValueError(error)
     if scheduler["active"]:
@@ -335,7 +343,8 @@ def select_images(mode, image_start, image_refs, batch_images, contexts):
 
 def caption_input_info(image_start, image_end, image_refs, control_image=None, main_reference=False):
     starts, ends, refs = [[image for image in image_list(values) if image is not None] for values in (image_start, image_end, image_refs)]
-    return dict(count=len(starts) + len(ends) + len(refs) + int(control_image is not None), anchor="Start Image" if starts else "End Image" if ends else "Control Image", main_reference=main_reference)
+    return dict(count=len(starts) + len(ends) + len(refs) + int(control_image is not None), reference_count=len(refs),
+                anchor="Start Image" if starts else "End Image" if ends else "Control Image", main_reference=main_reference)
 
 
 def warn_florence_images(server_config, mode, image_start, image_refs, batch_images, prompt_count, input_info=None):

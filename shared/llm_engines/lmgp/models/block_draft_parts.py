@@ -155,7 +155,7 @@ def append(draft, features, positions):
         if state.append_graph is None:
             state.features[:count].copy_(features[0])
             _context(draft, state.features, state.position, state.count, state.context, state.context_kv)
-            graph = cuda_graphs.Graph()
+            graph = draft._new_graph()
             with torch.cuda.graph(graph, stream=cuda_graphs.capture_stream(torch.cuda.current_device()), capture_error_mode="thread_local"):
                 _context(draft, state.features, state.position, state.count, state.context, state.context_kv)
             state.append_graph = graph
@@ -198,7 +198,7 @@ def propose(draft, anchor, start_position, embedding, output):
     state.block_position.fill_(start_position)
     if state.block_graph is None:
         _block(draft, embedding, output)
-        graph = cuda_graphs.Graph()
+        graph = draft._new_graph()
         with torch.cuda.graph(graph, stream=cuda_graphs.capture_stream(torch.cuda.current_device()), capture_error_mode="thread_local"):
             state.proposal = _block(draft, embedding, output)
         state.block_graph = graph
@@ -230,22 +230,18 @@ def selected(draft):
     return None if state is None or state.proposal is None else state.proposal[2]
 
 
-def launch_ahead(draft, features, packed):
-    """After the acceptance graph of a verification, before the host reads its result: the context rows of the tokens it emitted and the block that follows them, from
-    what the device holds - packed = [count, accepted, visited, fallback, valid length, tokens...] (dflash_sampling.accept_block): the count of rows, the last emitted token
-    as the anchor, the position after the rows. features [1, rows, taps * hidden]: the verification's. False when the passes are not recorded yet (their usual calls
-    record them). confirm() then tells append() and propose() what was done."""
+def launch_ahead(draft, features, count, anchor):
+    """Run the next block alongside the target commit, with the verified count and last emitted token."""
     state = draft._parts_state
     if state.append_graph is None or state.block_graph is None:
         return False
     state.features[:features.shape[1]].copy_(features[0])
     state.position.fill_(draft._length)
-    state.count.copy_(packed[0])
+    state.count.fill_(count)
     state.append_graph.replay()
-    anchor = packed.gather(0, packed[:1] + 4)[0]
-    state.ids[0, 0].copy_(anchor)
-    state.anchor_token.copy_(anchor)
-    state.block_position.copy_(packed[0] + draft._length)
+    state.ids[0, 0].fill_(anchor)
+    state.anchor_token.fill_(anchor)
+    state.block_position.fill_(count + draft._length)
     state.block_graph.replay()
     return True
 

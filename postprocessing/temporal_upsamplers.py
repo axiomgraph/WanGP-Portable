@@ -44,6 +44,7 @@ from shared.attention import attention_shared_state
 from shared.utils import offload_registry
 from . import memory as processor_memory
 from . import parameter_ui
+from . import selection
 from .processor_status import PROCESSOR_STATUS_DISABLED, PROCESSOR_STATUS_ENABLED, PROCESSOR_STATUS_UNKNOWN, handler_reason_disabled, handler_status, handler_method_available, handler_method_in_choices
 from .model_context import compatible_loaded_model
 
@@ -60,10 +61,12 @@ CATEGORY_TEXTURER = "texturer"
 temporal_upsampler_handlers = [
     "postprocessing.rife.temporal_upsampler.RifeTemporalUpsampler",
     "postprocessing.dlss5.temporal_upsampler.DLSSGTemporalUpsampler",
+    "postprocessing.obssplat.handlers.ObsSplatTemporal",
     "postprocessing.hunyuan3d_paint.texturer.Hunyuan3DPaintTexturer",
     "postprocessing.supratex.texturer.SupraTexTexturer",
     "postprocessing.pixal3d_texture.texturer.Pixal3DTexturer",
     "postprocessing.trellis2_texture.texturer.Trellis2Texturer",
+    "postprocessing.flito_texture.texturer.FLiToTexturer",
 ]
 _temporal_upsampler_handlers: list[Any] = []
 _temporal_upsampler_server_config: dict[str, Any] | None = None
@@ -76,6 +79,7 @@ class TemporalUpsamplerConfigBinding:
     handler: Any
     config_key: str
     controls: list[tuple[str, Any]]
+    tab: Any = None
 
 
 def format_multiplier(scale: float) -> str:
@@ -353,7 +357,8 @@ def query_method_choices(enabled_only: bool = False, *, selected_method: str = "
         handler_def = handler.query_temporal_upsampler_def()
         if media_kind not in handler_media(handler):
             continue
-        choices += [(_method_pos(handler_def, method), str(label or "").casefold(), str(method or ""), label, method) for label, method in _method_choices(handler_def) if handler_method_in_choices(handler, method, selected_method=selected_method, include_hidden=include_hidden)]
+        listed = selection.listed(_temporal_upsampler_server_config, selection.group(selection.TEMPORAL, media_kind), config_key_for_handler(handler))
+        choices += [(_method_pos(handler_def, method), str(label or "").casefold(), str(method or ""), label, method) for label, method in _method_choices(handler_def) if handler_method_in_choices(handler, method, selected_method=selected_method, include_hidden=include_hidden, listed=listed)]
     return [(label, method) for _, _, _, label, method in sorted(choices)]
 
 
@@ -459,12 +464,27 @@ def validate_temporal_upsampling(temporal_upsampling, *, source_is_image: bool =
     return "Temporal Upsampling can not be used with an Image" if source_is_image else ""
 
 
-def temporal_upsample(temporal_upsampling, sample, previous_last_frame, fps, *, main_offloadobj=None, loaded_model_context=None, **kwargs):
+def joint_spatial_value(temporal_upsampling, spatial_upsampling):
+    """Spatial selection consumed by the temporal handler in a single pass, or an empty string for the usual chain."""
+    if temporal_upsampling and spatial_upsampling:
+        handler = find_temporal_upsampler(temporal_upsampling)
+        methods = getattr(handler, "joint_spatial_methods", ())
+        if methods:
+            from .spatial_upsamplers import split_upsampling_value
+            split = split_upsampling_value(spatial_upsampling)
+            if split is not None and split[0] in methods:
+                return spatial_upsampling
+    return ""
+
+
+def temporal_upsample(temporal_upsampling, sample, previous_last_frame, fps, *, main_offloadobj=None, loaded_model_context=None, joint_spatial="", **kwargs):
     handler = find_temporal_upsampler(temporal_upsampling)
     if handler is None:
         if str(temporal_upsampling or "").strip():
             raise ValueError(f"No temporal upsampler registered for '{temporal_upsampling}'")
         return sample, previous_last_frame, fps
+    if joint_spatial:
+        kwargs["joint_spatial"] = joint_spatial
     kwargs["profile"] = 0
     if kwargs.get("init_pipe") is None:
         kwargs["init_pipe"] = partial(processor_memory.init_pipe, server_config=_temporal_upsampler_server_config)
@@ -603,11 +623,12 @@ def create_config_ui(gr, server_config: dict[str, Any], *, lock_config: bool = F
     with gr.Tabs():
         for handler in handlers:
             config = write_config_section(server_config, handler, read_config_section(server_config, handler))
-            with gr.Tab(handler.query_temporal_upsampler_def()["name"]) as tab:
+            key = config_key_for_handler(handler)
+            with gr.Tab(handler.query_temporal_upsampler_def()["name"], id=key) as tab:
                 controls = handler.create_config_ui(gr, config, lock_config=lock_config)
             tab.visible = bool(controls)
             if controls:
-                bindings.append(TemporalUpsamplerConfigBinding(handler, config_key_for_handler(handler), list(controls)))
+                bindings.append(TemporalUpsamplerConfigBinding(handler, key, list(controls), tab))
     return bindings
 
 

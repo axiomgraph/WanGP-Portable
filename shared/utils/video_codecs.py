@@ -57,6 +57,12 @@ def normalize_video_audio_codec(codec_key: str | None) -> str:
     return str(codec_key or "aac_128").strip().lower() or "aac_128"
 
 
+def video_output_settings(server_config: dict) -> tuple[str, str, str]:
+    """The video codec, container and soundtrack codec keys WanGP saves videos with (Configuration > Outputs)."""
+    return (normalize_video_codec(server_config.get("video_output_codec")), normalize_video_container(server_config.get("video_container")),
+            normalize_video_audio_codec(server_config.get("audio_output_codec")))
+
+
 def get_video_container_extension(container: str | None) -> str:
     container = normalize_video_container(container)
     return f".{container}" if container in SUPPORTED_VIDEO_CONTAINERS else ".mp4"
@@ -78,9 +84,10 @@ def nvenc_available(ffmpeg_exe: str, encoder: str, size: tuple[int, int] = (256,
     key = (ffmpeg_exe, encoder, *size)
     if key not in _nvenc_probes:
         import subprocess
+        from shared import media_process
         try:
-            result = subprocess.run([ffmpeg_exe, "-v", "error", "-f", "lavfi", "-i", f"color=s={size[0]}x{size[1]}:r=24", "-frames:v", "2", "-c:v", encoder, "-f", "null", "-"],
-                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            result = media_process.run([ffmpeg_exe, "-v", "error", "-f", "lavfi", "-i", f"color=s={size[0]}x{size[1]}:r=24", "-frames:v", "2", "-c:v", encoder, "-f", "null", "-"],
+                                       stdin=subprocess.DEVNULL, capture_output=True, timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             _nvenc_probes[key] = result.returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             _nvenc_probes[key] = False

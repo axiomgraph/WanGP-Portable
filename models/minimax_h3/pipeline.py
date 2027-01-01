@@ -23,6 +23,7 @@ from shared.utils.frame_scheduler import SLASH_BLOCK_RE, floor_frame_count, norm
 from shared.utils.utils import convert_video_tensor_to_uint8_chunked
 from .constants import (H3_AUDIO_REFINEMENT_DENOISE, H3_AUDIO_REFINEMENT_SETTING, H3_AUDIO_REFINEMENT_STEPS, H3_CONTROL_LATENT_CONTINUATION,
                         H3_HYPERFLOW_LORA, H3_PHASE_2_NOISE_LEVEL_START_DEFAULT, H3_REGENERATE_IC_LORA, H3_REGENERATE_IC_TASK, H3_REGENERATE_LORA,
+                        REFVSR_ADAPTER, h3_selected_lora as _selected_lora,
                         h3_grouped_masking_enabled, h3_veda_full_layers)
 from .dialogue import H3_DIALOGUE_GENERATION, generate_dialogue, is_dialogue_prompt
 from .excerpts import H3_AUDIO_EXCERPTS_SETTING, H3_VIDEO_EXCERPTS_SETTING, parse_excerpts, reference_video_frame_limit
@@ -36,7 +37,7 @@ from .p_h3_image import p_h3_image_sigmas, reference_size, size_at_area
 from .hyperflow import HYPERFLOW_STEPS, HYPERFLOW_VIDEO_SHIFT, checkpoint_lora_offsets, grid_tail_sigmas, video_sigmas as hyperflow_video_sigmas
 from shared.utils.pdd import pdd_sampling_plans, pdd_sampling_plans_for_sigmas
 from shared.utils.anyflow2 import anyflow2_body_steps, raw_schedule
-from .dwd import pi_h3_sigmas
+from .dwd import DWD_TWO_PHASE, PI_SCHEDULES, pi_h3_sigmas
 from .pika import PIKA_SOLVER, PIKA_STEPS, PIKA_VIDEO_SHIFT, noise as pika_noise, renoise_ as pika_renoise_, sigma_schedule as pika_sigma_schedule
 from .dmad import DMAD_AUDIO_SHIFT, DMAD_SOLVER, LCM_SOLVER, renoise_ as dmad_renoise_
 from .spectrum import MiniMaxH3Spectrum
@@ -134,6 +135,27 @@ def _phase_2_tile_weights(height, width, top_overlap=0, bottom_overlap=0,
     return (height_weights[:, None] * width_weights[None]).view(1, 1, 1, height, width)
 
 
+def _phase_2_tiles(height, width):
+    """Shared 2x2 geometry and cosine feathering in latent coordinates."""
+    row_tiles, column_tiles = _spatial_tiles(height), _spatial_tiles(width)
+    target_latent_h, target_latent_w = math.ceil(height / 16), math.ceil(width / 16)
+    phase_2_tiles = []
+    phase_2_weight_sum = torch.zeros((1, 1, 1, target_latent_h, target_latent_w), dtype=torch.float32, device="cpu")
+    for row, (top, tile_height) in enumerate(row_tiles):
+        top_overlap = 0 if not row else row_tiles[row - 1][0] + row_tiles[row - 1][1] - top
+        bottom_overlap = 0 if row + 1 == len(row_tiles) else top + tile_height - row_tiles[row + 1][0]
+        for column, (left, tile_width) in enumerate(column_tiles):
+            left_overlap = 0 if not column else column_tiles[column - 1][0] + column_tiles[column - 1][1] - left
+            right_overlap = 0 if column + 1 == len(column_tiles) else left + tile_width - column_tiles[column + 1][0]
+            latent_top, latent_left = top // 16, left // 16
+            latent_height, latent_width = tile_height // 16, tile_width // 16
+            weights = _phase_2_tile_weights(latent_height, latent_width, top_overlap // 16, bottom_overlap // 16,
+                                            left_overlap // 16, right_overlap // 16)
+            phase_2_weight_sum[..., latent_top:latent_top + latent_height, latent_left:latent_left + latent_width].add_(weights)
+            phase_2_tiles.append((latent_top, latent_left, latent_height, latent_width, weights))
+    return phase_2_tiles, phase_2_weight_sum
+
+
 def _video_to_uint8_cpu(video, max_buffer_mb=64):
     output = torch.empty(video.shape, dtype=torch.uint8, device="cpu")
     frame_bytes = max(1, video.shape[0] * video.shape[-2] * video.shape[-1] * (video.element_size() + 1))
@@ -166,21 +188,6 @@ def _build_frozen_control_video(input_frames, input_video, frame_num, prefix_fra
 
 def _qwen_frames(video):
     return guide_to_float(video).permute(1, 2, 3, 0).add(1.0).mul_(0.5).clamp_(0.0, 1.0)
-
-
-def _selected_lora(loras_selected, loras_slists, name, phase):
-    """(path, multiplier) of the selected LoRA file `name` in phase 1 or 2, (None, 0.0) when it is not selected."""
-    if loras_slists is None:
-        return None, 0.0
-    for index, lora in enumerate(loras_selected or ()):
-        path = str(lora).split("|", 1)[0]
-        if os.path.basename(path).lower() == name:
-            multiplier = loras_slists[f"phase{phase}"][index]
-            values = set(multiplier) if isinstance(multiplier, list) else {multiplier}
-            if len(values) > 1:
-                raise ValueError(f"The LoRA '{name}' takes one multiplier per phase")
-            return path, float(values.pop())
-    return None, 0.0
 
 
 def _draft_crop(draft_size, canvas, tile, patch=2):
@@ -425,6 +432,7 @@ def _pil_to_video(image):
 
 class MiniMaxH3Pipeline:
     refinement_api = "masked_video_sigma_v1"
+    yimu = False
 
     def __init__(self, transformer, text_encoder, video_vae, audio_vae, latent_upscaler=None, reference_mode=False, audio_only=False, dtype=torch.bfloat16, fixed_prompt=None, image_model=None, remake_mode=None):
         self.dwd_lora = None  # pi-H3 DWD: the URL of its built-in LoRA (handler)
@@ -439,8 +447,11 @@ class MiniMaxH3Pipeline:
         if video_vae.upsampling:
             # Masked refiners require a decoder that preserves the input dimensions.
             self.refinement_api = None
-        self.video_encoder = torch.nn.ModuleDict({"encoder": video_vae.encoder, "quant_conv": video_vae.quant_conv})
-        self.video_decoder = torch.nn.ModuleDict({"post_quant_conv": video_vae.post_quant_conv, "decoder": video_vae.decoder})
+        if hasattr(video_vae, "quant_conv"):
+            self.video_encoder = torch.nn.ModuleDict({"encoder": video_vae.encoder, "quant_conv": video_vae.quant_conv})
+            self.video_decoder = torch.nn.ModuleDict({"post_quant_conv": video_vae.post_quant_conv, "decoder": video_vae.decoder})
+        else:
+            self.video_encoder, self.video_decoder = video_vae.encoder, video_vae.decoder
         # These are profiled as separate MMGP models. Preserve the dtype selected
         # while loading the VAE instead of applying the transformer's global dtype.
         self.video_encoder._convertWeightsFloatTo = None
@@ -454,7 +465,6 @@ class MiniMaxH3Pipeline:
         self.ptd = False
         self.audio_only = bool(audio_only)
         self.reference_drop = None  # reference compression, while a generation adds its references: the share of each reference video's tokens left out
-        self.dialogue_whisper = None
         self.dtype = dtype
         self.text_encoder_cache = TextEncoderCache()
         self.recycle_latents = False  # model def "recycle_latents": a continuation's overlap rows are the previous call's latents (_recycled_overlap)
@@ -487,7 +497,7 @@ class MiniMaxH3Pipeline:
     @_interrupt.setter
     def _interrupt(self, value):
         self._abort = bool(value)
-        for name in ("transformer", "text_encoder", "vae", "audio_vae", "latent_upscaler", "dialogue_whisper"):
+        for name in ("transformer", "text_encoder", "vae", "audio_vae", "latent_upscaler"):
             if hasattr(self, name):
                 module = getattr(self, name)
                 if module is not None:
@@ -538,11 +548,12 @@ class MiniMaxH3Pipeline:
             return [], []
         # Window overrides can turn the accelerator off later, requiring the default again.
         window_overrides = any("loras_mult" in match.group(1).lower() for prompt in prompts for match in SLASH_BLOCK_RE.finditer(prompt))
-        if accelerator_loras and not window_overrides:
+        if activated_loras and not window_overrides:
             _, slists, error = parse_loras_multipliers(loras_multipliers, len(activated_loras), num_inference_steps, nb_phases=guidance_phases)
             if error:
                 raise ValueError(f"Error parsing Loras: {error}")
-            if any(value != 0 for multiplier in slists["phase2"][:len(accelerator_loras)] for value in (multiplier if isinstance(multiplier, list) else [multiplier])):
+            if (_selected_lora(activated_loras, slists, REFVSR_ADAPTER, 2)[1] or
+                    any(value != 0 for multiplier in slists["phase2"][:len(accelerator_loras)] for value in (multiplier if isinstance(multiplier, list) else [multiplier]))):
                 self._phase_2_loras = None
                 return [], []
         return [model_def[H3_TURBO_LORA_KEY]], ["0;1"]
@@ -576,8 +587,6 @@ class MiniMaxH3Pipeline:
             self.audio_vae._interrupt = self._interrupt
         if self.latent_upscaler is not None:
             self.latent_upscaler._interrupt = self._interrupt
-        if self.dialogue_whisper is not None:
-            self.dialogue_whisper._interrupt = self._interrupt
 
     @staticmethod
     def _update_tensor_digest(digest, tensor):
@@ -613,7 +622,8 @@ class MiniMaxH3Pipeline:
         return self.text_encoder_cache.encode(encode_fn, prompt, device=self.device, cache_keys=cache_key)[0]
 
     def _configure_tiling(self, _tile_size):
-        self.vae.enable_tiling(tile_sample_min_height=256, tile_sample_min_width=256)
+        if hasattr(self.vae, "enable_tiling"):
+            self.vae.enable_tiling(tile_sample_min_height=256, tile_sample_min_width=256)
 
     def _encode_video(self, video, keep_all_latents=False):
         self._check_abort()
@@ -929,7 +939,14 @@ class MiniMaxH3Pipeline:
                  guide_phases=1, switch_threshold=H3_PHASE_2_NOISE_LEVEL_START_DEFAULT, loras_slists=None, loras_selected=None, set_progress_status=None,
                  starting_sigma=None, preserve_input_mask_values=False, refinement_mode=False,
                  custom_settings=None, duration_seconds=None, verbose_level=0, dialogue_segment=False, image_mode=0,
-                 context_scale=None, overlapped_latents=None, window_start_frame_no=0, batch_size=1, input_custom=None, world_output=None, world_segment=False, decode_audio=True, **kwargs):
+                 context_scale=None, overlapped_latents=None, window_start_frame_no=0, batch_size=1, input_custom=None, world_output=None, world_segment=False, decode_audio=True, offloadobj=None, **kwargs):
+        if self.yimu:
+            from .yimu import generate
+            self._set_interrupt_state()
+            self._check_abort()
+            self._configure_tiling(VAE_tile_size)
+            return generate(self, input_prompt, input_ref_images[0], audio_guide, frame_num, height, width, seed,
+                            custom_settings or {}, callback, set_progress_status)
         if self.world is not None and not world_segment:  # a world model: its prompt's segments, or an exploration (world.H3World)
             return self.world.generate(input_prompt, input_custom, world_output, image_start, frame_num, height, width, seed, callback,
                                        {"sampling_steps": sampling_steps, "VAE_tile_size": VAE_tile_size, "set_progress_status": set_progress_status, "attention_sparsity": attention_sparsity, "loras_slists": loras_slists,
@@ -944,7 +961,7 @@ class MiniMaxH3Pipeline:
                 duration_seconds=duration_seconds, sampling_steps=sampling_steps, seed=seed, shift=shift, callback=callback,
                 VAE_tile_size=VAE_tile_size, fps=fps, sample_solver=sample_solver, attention_sparsity=attention_sparsity,
                 loras_slists=loras_slists, loras_selected=loras_selected, custom_settings=custom_settings,
-                set_progress_status=set_progress_status, verbose_level=verbose_level)
+                set_progress_status=set_progress_status, verbose_level=verbose_level, offloadobj=offloadobj)
         self._use_shared_components()
         hyperflow = self.transformer.endpoint_gate is not None  # HyperFlow H3 Flash
         two_phases = int(guide_phases) > 1
@@ -972,13 +989,21 @@ class MiniMaxH3Pipeline:
                               or sample_solver not in ("euler", LCM_SOLVER) or self.transformer.cache is not None):
             raise ValueError("H3-Image samples one phase with Euler or LCM, without custom sigmas or step skipping")
         dwd = self.transformer.dwd_head is not None  # pi-H3 DWD: the last step's forward also predicts the frames
+        # DWD UltraFrame: that step runs alone in a second, higher-resolution phase; the first phase has the other steps of the schedule
+        dwd_two_phase = DWD_TWO_PHASE.get(self.transformer.dwd_release) if dwd else None
         if dwd:
-            if (int(sampling_steps) != self.transformer.dwd_steps or two_phases or sample_solver != "euler" or starting_sigma is not None or refinement_mode or image_mode
+            schedule_steps = int(sampling_steps) + 1 if dwd_two_phase else int(sampling_steps)
+            if ((not two_phases or schedule_steps not in PI_SCHEDULES[self.transformer.dwd_release][0] or H3_PHASE_2_TILING_FLAG in (video_prompt_type or "")) if dwd_two_phase
+                    else two_phases or schedule_steps != self.transformer.dwd_steps) or (sample_solver != "euler" or starting_sigma is not None or refinement_mode or image_mode
                     or self.transformer.cache is not None or any(sigmas is not None for sigmas in custom_sigmas or ()) or int(batch_size) != 1 or self.vae.upsampling):
-                raise ValueError(f"This pi-H3 DWD model generates videos in one phase of exactly {self.transformer.dwd_steps} Euler steps on its own schedule, "
+                raise ValueError(f"DWD UltraFrame generates videos in two phases, {' or '.join(str(steps - 1) for steps in PI_SCHEDULES[self.transformer.dwd_release][0])} "
+                                 "low-resolution Euler steps then one high-resolution step, on its own schedule, without custom sigmas, step skipping, "
+                                 "phase 2 tiling or VAE upsampling" if dwd_two_phase else
+                                 f"This pi-H3 DWD model generates videos in one phase of exactly {self.transformer.dwd_steps} Euler steps on its own schedule, "
                                  "without custom sigmas, step skipping or VAE upsampling")
             shift = 12.0
-            custom_sigmas = [pi_h3_sigmas(sampling_steps, self.transformer.dwd_release, shift)]
+            dwd_sigmas = pi_h3_sigmas(schedule_steps, self.transformer.dwd_release, shift)
+            custom_sigmas = [dwd_sigmas[:-1], dwd_sigmas[-1:]] if dwd_two_phase else [dwd_sigmas]
         phase_1_sigmas = (h3_image_sigmas(int(sampling_steps)) if self.h3_image else  # 6 steps: the grid of the output heads; others: the pDMD grid
                           custom_sigmas[0] if custom_sigmas and custom_sigmas[0] is not None else p_h3_image_sigmas(int(sampling_steps)) if self.image_model else VIGGLE_REMAKE_SIGMAS[self.remake_mode] if self.remake_mode
                           else hyperflow_video_sigmas(sampling_steps) if hyperflow_phase_1 else None)
@@ -1115,11 +1140,18 @@ class MiniMaxH3Pipeline:
         if batch > 1 and (two_phase or pika or video_to_video):
             raise ValueError("MiniMax H3 generates several images at once in one phase, without a source image to denoise")
         tiled_phase_2 = two_phase and H3_PHASE_2_TILING_FLAG in (video_prompt_type or "")
+        refvsr = two_phases and bool(_selected_lora(loras_selected, loras_slists, REFVSR_ADAPTER, 2)[1])
+        if refvsr:
+            if not self.reference_mode or not two_phase or regenerate_ic or hyperflow_phase_2 or image_outputs or pdd or dwd:
+                raise ValueError("TaoMate-RefVSR needs two standard Ref2VA video phases without another Phase 2 accelerator.")
+            if int(sampling_steps2) not in (1, 2) or sample_solver != "euler":
+                raise ValueError("TaoMate-RefVSR requires Euler and one or two steps in Phase 2.")
         if two_phase:
-            if self.latent_upscaler is None:
+            if self.latent_upscaler is None and not refvsr:
                 raise RuntimeError("MiniMax H3 two-phase generation requires the latent upscaler")
-            height = max(32, round(target_height / H3_TWO_PHASE_SCALE / 32) * 32)
-            width = max(32, round(target_width / H3_TWO_PHASE_SCALE / 32) * 32)
+            phase_1_scale = dwd_two_phase["phase_1_scale"] if dwd_two_phase else (3.0 if refvsr else H3_TWO_PHASE_SCALE)
+            height = max(32, round(target_height / phase_1_scale / 32) * 32)
+            width = max(32, round(target_width / phase_1_scale / 32) * 32)
 
         def activate_lora_phase(phase, steps):
             if loras_slists is None:
@@ -1145,7 +1177,7 @@ class MiniMaxH3Pipeline:
             default_index, accelerator_count = self._phase_2_loras
             phase_2_multipliers = loras_slists["phase2"][default_index + 1:default_index + 1 + accelerator_count]
             override = any(value != 0 for multiplier in phase_2_multipliers for value in (multiplier if isinstance(multiplier, list) else [multiplier]))
-            loras_slists["phase2"][default_index] = 0.0 if override else 1.0
+            loras_slists["phase2"][default_index] = 0.0 if override or refvsr else 1.0
             loras_slists["shared"][default_index] = False
 
         activate_lora_phase(1, int(sampling_steps))
@@ -1479,7 +1511,7 @@ class MiniMaxH3Pipeline:
             base_start = starting_sigma / (float(shift) - starting_sigma * (float(shift) - 1.0))
             base_sigmas = torch.linspace(base_start, 0.0, int(sampling_steps) + 1, dtype=torch.float32, device=self.device)
         sigmas_video = torch.unique_consecutive(float(shift) * base_sigmas / (1.0 + (float(shift) - 1.0) * base_sigmas))
-        audio_shift = DMAD_AUDIO_SHIFT if dmad else 3.0
+        audio_shift = DMAD_AUDIO_SHIFT if dmad else dwd_two_phase["audio_shift"] if dwd_two_phase else 3.0
         sigmas_audio = torch.unique_consecutive(audio_shift * base_sigmas / (1.0 + (audio_shift - 1.0) * base_sigmas))
         if pika:
             sigmas_video, sigmas_audio = pika_sigma_schedule(self.device)
@@ -1520,7 +1552,7 @@ class MiniMaxH3Pipeline:
         audio_scale = float(shift) / 3.0
 
         def run_denoising(stage_sigmas_video, stage_sigmas_audio, description, denoising_extra="", pass_no=-1, freeze_audio=False, stage_solver=None, use_cache=True, effective_sigmas_video=None,
-                          refiner_plan=None):
+                          refiner_plan=None, anyflow_steps=None):
             nonlocal video, audio
             stage_solver = stage_solver or sample_solver
             audio_on_video_schedule = stage_solver in ("res_multistep", "ralston_2s")
@@ -1623,8 +1655,8 @@ class MiniMaxH3Pipeline:
                     self._set_interrupt_state()
                     self._check_abort()
                     payload["attention_sparsity"] = tau_start + (SOL_ATTN_TAU_END - tau_start) * step / tau_denominator
-                    if anyflow:
-                        payload["output_lora_steps"] = (anyflow[step], step)
+                    if anyflow_steps:
+                        payload["output_lora_steps"] = (anyflow_steps[step], step)
                     else:
                         offload.set_step_no_for_lora(self.transformer, step)
                     if pdd:
@@ -1655,7 +1687,7 @@ class MiniMaxH3Pipeline:
                                                sigma_video, source_buffer, 1.0 - VISUAL_COND_TIMESTEP)
                     model_sigma_video = condition_control_video(video, sigma_video)
                     payload["endpoint_sigmas"] = (sigma_video_next, stage_sigmas_audio[step + 1])  # where the step lands: HyperFlow's r
-                    if dwd and step == model_steps - 1:  # frames as WGP's uint8 conversion gives them, converted on the GPU
+                    if dwd and step == model_steps - 1 and pass_no == dwd_pass:  # frames as WGP's uint8 conversion gives them, converted on the GPU
                         payload["dwd_convert"] = lambda pixels: self.vae._prepare_decoded_chunk(pixels, "truncate")
                     video_velocity, audio_velocity = self.transformer(
                         video, audio, model_sigma_video, stage_sigmas_audio[step:step + 1], context, payload,
@@ -1836,15 +1868,33 @@ class MiniMaxH3Pipeline:
                 if audio_on_video_schedule:
                     audio[..., target_audio_condition_latents:].div_(audio_scale)
 
+        if dwd_two_phase and not two_phase:
+            raise ValueError("DWD UltraFrame draws every frame in its second phase: it cannot keep the frames of a control video")
+        dwd_pass = 2 if dwd_two_phase else -1  # the pass whose last step feeds the DWD head
         phase_1_extra = "Phase 1/2 Low Resolution" if two_phase else ""
         if set_progress_status is not None:
             set_progress_status(phase_1_extra or "Denoising")
         refiner_plans = normalize_self_refiner_plan(self_refiner_plan or "", max_plans=2)[0] if self_refiner_setting else []  # one plan per phase, ";" between them
+        # AnyFlow's four scheduled heads belong to the main pass. Audio refinement runs with all LoRAs disabled.
         run_denoising(sigmas_video, sigmas_audio, "H3 phase 1 denoising" if two_phase else "H3 denoising", phase_1_extra, 1 if two_phase else -1,
-                      effective_sigmas_video=refinement_sigmas_video, refiner_plan=refiner_plans[0] if refiner_plans and refiner_plans[0] else None)
+                      effective_sigmas_video=refinement_sigmas_video, refiner_plan=refiner_plans[0] if refiner_plans and refiner_plans[0] else None,
+                      anyflow_steps=anyflow)
 
-        decoded_video = payload.pop("dwd_video")[0, :, :target_frames] if dwd else None
-        if two_phase:
+        decoded_video = payload.pop("dwd_video")[0, :, :target_frames] if dwd and not dwd_two_phase else None
+        if refvsr:
+            from .refvsr import restore, sigma_schedule
+            from .refvsr_bridge import borrowed_resizer
+
+            # Drop the draft's attention tables and conditioning before encoding the original photos.
+            payload = context = visual_latents = audio_latents = source_latents = source_noise = source_buffer = editable_mask = None
+            apply_phase_2_lora_policy()
+            activate_lora_phase(2, int(sampling_steps2))
+            sigmas = [*phase_2_sigmas, 0.0] if phase_2_sigmas is not None else sigma_schedule(float(switch_threshold), int(sampling_steps2))
+            video = restore(self, video, audio[..., :audio_t - audio_tail_latents], target=(target_height, target_width), prompt=input_prompt,
+                            images=kwargs.get("original_input_ref_images") or input_ref_images or [], fps=fps, seed=seed, sigmas=sigmas, callback=callback,
+                            pass_no=2, tiled=tiled_phase_2, attention_sparsity=float(attention_sparsity),
+                            upscaler_context=borrowed_resizer(offloadobj))
+        elif two_phase:
             self._use_shared_components()
             if set_progress_status is not None:
                 set_progress_status("Upscaling H3 latent between phases")
@@ -1918,12 +1968,14 @@ class MiniMaxH3Pipeline:
             payload["hyperflow_lora"] = (hyperflow_lora, hyperflow_lora_2) if hyperflow_lora_2 else None
             self._check_abort()
             phase_2_generator = torch.Generator(device="cpu").manual_seed(int(seed))
-            phase_2_sigmas_video = (torch.tensor((float(switch_threshold), *H3_PHASE_2_SIGMAS[1:]), dtype=torch.float32, device=self.device)
-                                   if int(sampling_steps2) == len(H3_PHASE_2_SIGMAS) - 1
-                                   else torch.linspace(float(switch_threshold), 0.0, int(sampling_steps2) + 1, dtype=torch.float32, device=self.device))
             if phase_2_sigmas is not None:
                 phase_2_sigmas_video = torch.tensor([*phase_2_sigmas, 0.0], dtype=torch.float32, device=self.device)
-            target_audio_condition_latents = audio_t
+            elif int(sampling_steps2) == len(H3_PHASE_2_SIGMAS) - 1 and float(switch_threshold) > H3_PHASE_2_SIGMAS[1]:
+                phase_2_sigmas_video = torch.tensor((float(switch_threshold), *H3_PHASE_2_SIGMAS[1:]), dtype=torch.float32, device=self.device)
+            else:  # Keep the schedule descending even when the start is at or below the usual second sigma.
+                phase_2_sigmas_video = torch.linspace(float(switch_threshold), 0.0, int(sampling_steps2) + 1, dtype=torch.float32, device=self.device)
+            if not dwd_two_phase:  # phase 2 keeps the audio of phase 1, except for DWD UltraFrame, which denoises it again
+                target_audio_condition_latents = audio_t
             target_video_condition_frames = 0
 
             if tiled_phase_2:
@@ -1939,8 +1991,6 @@ class MiniMaxH3Pipeline:
                 phase_2_noise = torch.randn(video.shape, generator=torch.Generator(device="cpu").manual_seed(int(seed)), dtype=torch.float32, device="cpu")
                 phase_2_latent_canvas = torch.lerp(phase_2_base_video, phase_2_noise, float(phase_2_sigmas_video[0]))
                 video = phase_2_base_video = None
-                row_tiles = _spatial_tiles(target_height)
-                column_tiles = _spatial_tiles(target_width)
                 tile_count = H3_PHASE_2_TILE_COUNT
                 if video_to_video:
                     phase_2_source_video = _resize_video(control_source, target_height, target_width)
@@ -1967,32 +2017,22 @@ class MiniMaxH3Pipeline:
                 else:
                     phase_2_source_noise = phase_2_source_buffer = None
 
+                tiles, phase_2_weight_sum = _phase_2_tiles(target_height, target_width)
                 phase_2_tiles = []
-                phase_2_weight_sum = torch.zeros((1, 1, 1, target_latent_h, target_latent_w), dtype=torch.float32, device="cpu")
-                for row, (top, tile_height) in enumerate(row_tiles):
-                    top_overlap = 0 if not row else row_tiles[row - 1][0] + row_tiles[row - 1][1] - top
-                    bottom_overlap = 0 if row + 1 == len(row_tiles) else top + tile_height - row_tiles[row + 1][0]
-                    for column, (left, tile_width) in enumerate(column_tiles):
-                        left_overlap = 0 if not column else column_tiles[column - 1][0] + column_tiles[column - 1][1] - left
-                        right_overlap = 0 if column + 1 == len(column_tiles) else left + tile_width - column_tiles[column + 1][0]
-                        latent_top, latent_left = top // 16, left // 16
-                        latent_height, latent_width = tile_height // 16, tile_width // 16
-                        tile_condition_rows = ([patchify_video(_crop_spatial_tile(condition, latent_top, latent_left, latent_height, latent_width), self.transformer.patch_size)
-                                                for condition in phase_2_keyframe_conditions])
-                        tile_condition_rows = torch.cat(tile_condition_rows) if tile_condition_rows else None
-                        weights = _phase_2_tile_weights(latent_height, latent_width, top_overlap // 16, bottom_overlap // 16,
-                                                        left_overlap // 16, right_overlap // 16)
-                        phase_2_weight_sum[..., latent_top:latent_top + latent_height, latent_left:latent_left + latent_width].add_(weights)
-                        tile_reference = None
-                        if regenerate_ic:  # the part of the draft under the tile, placed where it sits on the whole draft
-                            crop_top, crop_left, crop_height, crop_width = _draft_crop(draft_latent.shape[-2:], (target_latent_h, target_latent_w),
-                                                                                       (latent_top, latent_left, latent_height, latent_width))
-                            crop = draft_latent[..., crop_top:crop_top + crop_height, crop_left:crop_left + crop_width]
-                            tile_reference = (self._prepare_condition_rows([crop], [], phase_2_generator)[0],
-                                              [{**phase_2_refs[0], "latent_h": crop_height, "latent_w": crop_width,
-                                                "spatial_context": (*draft_latent.shape[-2:], crop_top, crop_left)}])
-                        phase_2_tiles.append((latent_top, latent_left, latent_height, latent_width, weights,
-                                              tile_condition_rows, (target_latent_h, target_latent_w, latent_top, latent_left), tile_reference))
+                for latent_top, latent_left, latent_height, latent_width, weights in tiles:
+                    tile_condition_rows = ([patchify_video(_crop_spatial_tile(condition, latent_top, latent_left, latent_height, latent_width), self.transformer.patch_size)
+                                            for condition in phase_2_keyframe_conditions])
+                    tile_condition_rows = torch.cat(tile_condition_rows) if tile_condition_rows else None
+                    tile_reference = None
+                    if regenerate_ic:  # the part of the draft under the tile, placed where it sits on the whole draft
+                        crop_top, crop_left, crop_height, crop_width = _draft_crop(draft_latent.shape[-2:], (target_latent_h, target_latent_w),
+                                                                                   (latent_top, latent_left, latent_height, latent_width))
+                        crop = draft_latent[..., crop_top:crop_top + crop_height, crop_left:crop_left + crop_width]
+                        tile_reference = (self._prepare_condition_rows([crop], [], phase_2_generator)[0],
+                                          [{**phase_2_refs[0], "latent_h": crop_height, "latent_w": crop_width,
+                                            "spatial_context": (*draft_latent.shape[-2:], crop_top, crop_left)}])
+                    phase_2_tiles.append((latent_top, latent_left, latent_height, latent_width, weights,
+                                          tile_condition_rows, (target_latent_h, target_latent_w, latent_top, latent_left), tile_reference))
 
                 source_latents = source_noise = source_buffer = editable_mask = None
                 self._use_transformer()
@@ -2086,7 +2126,7 @@ class MiniMaxH3Pipeline:
                 payload["keyframes"] = keyframes or None
                 payload["refs"] = phase_2_refs or None
                 payload["text_token_tags"] = text_tags
-                payload["target_audio_condition_latents"] = audio_t
+                payload["target_audio_condition_latents"] = target_audio_condition_latents
                 payload["target_video_condition_frames"] = 0
                 for key in ("layout_signature", "layout", "rope"):
                     payload.pop(key, None)
@@ -2111,8 +2151,16 @@ class MiniMaxH3Pipeline:
                 phase_2_noise = source_video = source_mask = None
                 if set_progress_status is not None:
                     set_progress_status("Phase 2/2 High Resolution")
-                run_denoising(phase_2_sigmas_video, torch.zeros_like(phase_2_sigmas_video), "H3 phase 2 denoising", "Phase 2/2 High Resolution", 2,
-                              freeze_audio=True, stage_solver=H3_PHASE_2_SAMPLE_SOLVER, use_cache=False, refiner_plan=refiner_plans[1] if len(refiner_plans) > 1 and refiner_plans[1] else None)
+                phase_2_sigmas_audio = torch.zeros_like(phase_2_sigmas_video)
+                if dwd_two_phase:  # the audio of phase 1 re-noised to the level of its trained audio shift
+                    phase_2_sigmas_audio = _map_shifted_sigma(phase_2_sigmas_video, float(shift), audio_shift)
+                    audio_noise = unpack_audio(torch.randn((audio_t * 2, 32), generator=torch.Generator(device="cpu").manual_seed(int(seed) + 1), dtype=torch.float32, device="cpu"))
+                    audio[..., target_audio_condition_latents:].lerp_(audio_noise[..., target_audio_condition_latents:].to(audio), phase_2_sigmas_audio[0])
+                    audio_noise = None
+                run_denoising(phase_2_sigmas_video, phase_2_sigmas_audio, "H3 phase 2 denoising", "Phase 2/2 High Resolution", 2,
+                              freeze_audio=not dwd_two_phase, stage_solver=H3_PHASE_2_SAMPLE_SOLVER, use_cache=False, refiner_plan=refiner_plans[1] if len(refiner_plans) > 1 and refiner_plans[1] else None)
+                if dwd_two_phase:
+                    decoded_video = payload.pop("dwd_video")[0, :, :target_frames]
             phase_2_presentation = phase_2_visual_latents = phase_2_reference_presentation = phase_2_reference_latents = phase_2_refs = draft_latent = None
             if saved_phase_1_audio is not None:
                 audio = saved_phase_1_audio
@@ -2121,7 +2169,9 @@ class MiniMaxH3Pipeline:
         audio_refinement = "none" if self.audio_only or image_outputs else (custom_settings or {}).get(H3_AUDIO_REFINEMENT_SETTING, "none")
         if pdd or dwd or soundtrack or not self.reference_mode and any(flag in (audio_prompt_type or "") for flag in "AK"):
             audio_refinement = "none"
-        if audio_refinement != "none":
+        # Saved tasks can include parameters after the mode (e.g. disabled:6:0.5).
+        # Keep the three original quality choices as opt-ins alongside the current enabled mode.
+        if str(audio_refinement).partition(":")[0] in ("enabled", "high", "medium", "low"):
             refinement_steps = H3_AUDIO_REFINEMENT_STEPS
             full_steps = round(refinement_steps / H3_AUDIO_REFINEMENT_DENOISE)
             refinement_base_sigmas = torch.linspace(1.0, 0.0, full_steps + 1, dtype=torch.float32, device=self.device)[-refinement_steps - 1:]

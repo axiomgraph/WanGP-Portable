@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import gc
 import glob
 import json
@@ -31,7 +32,7 @@ except Exception:  # pragma: no cover
     WeightQBytesTensor = None
 
 from . import chat_formats
-from .assets import INKLING2_MINI_DRAFTER_FILENAME, QWEN_CHECKPOINTS, qwen_draft_key, qwen_extra_files
+from .assets import INKLING2_MINI_DRAFTER_FILENAME, LOYAL_6GB_ORIGINAL, QWEN_CHECKPOINTS, qwen_draft_key, qwen_extra_files
 from .qwen3_5 import register_qwen35_config
 from .qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 from .vram_fit import lm_fit, safetensors_sizes
@@ -51,11 +52,14 @@ from .qwen35_vl import (
 
 # Debug only: comma-separated features the LLM engine must not use (graphs, triton, flash), e.g. WGP_LLM_DISABLE=graphs to compare with eager runs
 QWEN35_LLM_DISABLE_ENV = "WGP_LLM_DISABLE"
+QWEN35_GROW_KV_ENV = "WGP_DEEPY_GROW_KV"  # internal comparison only, 1 starts the assistant with a smaller paged cache
+QWEN35_INITIAL_CACHE_TOKENS = 12288
 QWEN35_LLM_PLANNED_CONTEXT = 32768  # tokens of KV cache planned beside the LLM's weights (MMGP cpuCompute pinning share)
 QWEN35_LLM_MAX_PRELOAD_MB = 0  # tests of partial residency: most VRAM the LLM's weights may keep (base, blocks, slots of the streamed ones); 0: all that fit
 QWEN35_LLM_PRELOAD_MARGIN_MB = 256  # VRAM the dynamic preload leaves free beyond the LLM's measured peaks, half of MMGP's default: its decode passes replay in CUDA graphs and vary less (16 GB cards near the edge: 35 -> 65 tk/s); None: MMGP's default
 # the input token table, unless the head shares it, in reserved RAM read by the GPU in place (MMGP runtime.map_in_ram): out of VRAM, same outputs
 QWEN35_LLM_MAPPED_TOKEN_TABLE = True
+LOYAL_6GB_REFUSAL_SCALE = 0.66  # calibrated on Loyal's activations. Bonsai 2.5 keeps the scale stored with its direction.
 QWEN35_LLM_ACTIVATIONS_MB = 512  # speculative decoding Auto: VRAM the LLM's passes take beside its weights and KV cache (about 330 MB measured for the 27B)
 QWEN4_EXP_PREFILL_CHUNK_TOKENS = 4096  # Qwen3.8 Flash-Next reads prompts by chunks: bounded activations and sparse attention, and each expert out of VRAM crosses the bus once per chunk
 INKLING2_PREFILL_CHUNK_TOKENS = 2048  # Inkling 2 reads prompts by chunks: bounded activations and attention scores
@@ -152,6 +156,8 @@ def _qwen35_kv_bytes(config, kv_cache_layout: str, tokens: int, row_rings: bool 
 def _qwen35_checkpoint_quantization(spec, model_path):
     # the quantization whose checkpoint the file is, None for a file of another name
     name = os.path.basename(str(model_path or "")).lower()
+    if name == LOYAL_6GB_ORIGINAL and "text_gguf_tq1_filename" in spec:
+        return "gguf_tq1"
     return next((quantization for quantization, (key, _) in QWEN_CHECKPOINTS.items() if str(spec.get(key, "")).lower() == name), None)
 
 
@@ -159,19 +165,22 @@ def _qwen35_mtp_filename(spec, backend, model_path, prism_metadata):
     # the MTP drafter's own checkpoint, None when the text checkpoint holds it: Bonsai 2.5 has its own head, other Bonsai files take Bonsai 2's
     quantization = _qwen35_checkpoint_quantization(spec, model_path) if backend == enhancer_quantization_GGUF else None
     if prism_metadata:
+        if prism_metadata.get("prism.hadamard.sign_mode") == "explicit-post":
+            return spec[qwen_draft_key("gguf_tq1")]
         return spec[qwen_draft_key(quantization if quantization == "gguf_ptq1_25" else "gguf_ptq1")]
     return spec.get("text_gguf_q3_mtp_filename" if quantization == "gguf_q3" else "text_mtp_filename")
 
 
-def _install_refusal_projection(model, path, use_triton):
+def _install_refusal_projection(model, path, use_triton, *, strength=None):
     # the uncensoring direction of a checkpoint, removed at the output of every block's attention and FFN (DirectionProjection)
     from safetensors import safe_open
     from shared.llm_engines.lmgp.models.qwen3_5 import DirectionProjection
     with safe_open(path, framework="pt", device="cpu") as reader:
-        direction, scale = reader.get_tensor("direction"), float(reader.metadata()["scale"])
+        direction = reader.get_tensor("direction")
+        scale = float(reader.metadata()["scale"]) if strength is None else strength
     for block in model.blk:
         block.refusal_projection = DirectionProjection(direction.clone(), scale, use_triton)
-    print(f"[Qwen3.5VL] Uncensored: refusal direction projected out of {2 * len(model.blk)} residual writers (scale {scale:g}).")
+    tqdm.write(f"[Qwen3.5VL] Uncensored: refusal direction projected out of {2 * len(model.blk)} residual writers (scale {scale:g}).")
 
 
 def qwen35_mtp_fit(assets_dir: str | None, variant: str | None, backend: str, model_path: str | None, kv_cache_layout: str):
@@ -810,7 +819,7 @@ def _describe_llm_features(features: dict, kv_cache_int8: bool, speculative: str
         from shared.deepy.config import describe_deepy_kv_cache_quantization
         from shared.llm_engines.lmgp.layers.kv_formats import parse_layout
         layout = parse_layout(kv_cache_layout or "int8")
-        exact = f" with INT8 sink and last {layout.recent_tokens} tokens" if layout.overlay else ""
+        exact = f" with INT8 sink and last {layout.recent_tokens} tokens{', kept at rewind points' if layout.rewind_windows else ''}" if layout.overlay else ""
         parts.append(f"{describe_deepy_kv_cache_quantization(layout.value)} KV cache{exact}" + (" (Triton paged attention)" if features["triton"] else " (dequantized attention)"))
     else:
         parts.append(item("FlashAttention 2", features["flash"], features["flash_reason"]))
@@ -877,6 +886,7 @@ def _get_or_create_vllm_engine(model, usage_mode: str | None = None):
         graph_pool_handle=graph_pool_handle,
         kv_cache_int8=bool(getattr(model, "_deepy_kv_cache_int8", False)),
         kv_cache_layout=str(getattr(model, "_deepy_kv_cache_layout", "") or "int8"),
+        initial_context_tokens=getattr(model, "_assistant_initial_context", 0) if usage_mode == "assistant" else 0,
     )
     model._prompt_enhancer_vllm_engine = engine
     model._prompt_enhancer_vllm_mode = usage_mode
@@ -1064,13 +1074,16 @@ def _generate_messages(
     raise RuntimeError("Qwen3.5 prompt enhancer text runtime is not configured with an available decode engine.")
 
 
+frequent_handoff = contextvars.ContextVar("frequent_handoff", default=False)
+
+
 def _suspend_prompt_enhancer_text_runtime(self):
     # model.unload: the engine stays with its graphs and gives its VRAM back (engine.suspend), resumed at the next request
     engine = getattr(self, "_prompt_enhancer_vllm_engine", None)
     if engine is not None:
         engine.suspend()
     _release_linear_state_staging(self)
-    _release_text_runtime_caches()
+    _release_text_runtime_caches(collect=not frequent_handoff.get())
 
 
 def _unload_prompt_enhancer_text_runtime(self):
@@ -1093,13 +1106,14 @@ def _release_linear_state_staging(model):
         staging.release()
 
 
-def _release_text_runtime_caches():
+def _release_text_runtime_caches(*, collect=True):
     try:
         clear_qwen35_runtime_caches()
     except Exception:
         pass
     reset_context()
-    gc.collect()
+    if collect:
+        gc.collect()
     if torch.cuda.is_available():
         try:
             torch.cuda.synchronize()
@@ -1684,6 +1698,11 @@ def load_qwen35_text_prompt_enhancer(
     from .config import BLOCK_DRAFT_METHODS
     block_draft_method = speculative_decoding if speculative_decoding in BLOCK_DRAFT_METHODS else None
     from .block_draft import BLOCK_DRAFT_VARIANTS
+    loyal = prism_metadata.get("prism.hadamard.sign_mode") == "explicit-post"
+    if loyal:
+        spec = {**spec, "display_name": "Loyal 6GB 27B"}
+    if loyal and block_draft_method:
+        raise ValueError("Loyal 6GB supports MTP with the Bonsai 2.5 drafter, or Disabled.")
     if block_draft_method is not None and (block_draft_method not in BLOCK_DRAFT_VARIANTS.get(variant, ()) or not (features["triton"] and features["flash"])):
         raise ValueError("DSpark, DFlash2 and DSpine require Qwen3.8/Bonsai 27B (Qwen4-35B-A3B: DFlash2), Triton and FlashAttention 2.")
     enable_mtp = bool(speculative_decoding and block_draft_method is None and architecture.supports_drafter(spec))
@@ -1747,12 +1766,14 @@ def load_qwen35_text_prompt_enhancer(
     if prism_metadata:
         from shared.qtypes.prism import install_prism_transforms
         install_prism_transforms(model, prism_metadata)
-        if features["triton"]:
+        if features["triton"] and not loyal:
             from shared.qtypes.prism import install_prism_decode
             install_prism_decode(model)
         refusal_files = [name for name in qwen_extra_files(spec, _qwen35_checkpoint_quantization(spec, model_path) or "gguf") if name.endswith("-direction.safetensors")]
-        if refusal_files:
-            _install_refusal_projection(model, _resolve_qwen35_checkpoint_file(assets_dir, refusal_files[0], variant=variant), features["triton"])
+        from shared.deepy.config import DEEPY_QWEN38_UNCENSORED_KEY, get_deepy_runtime_config
+        if refusal_files and get_deepy_runtime_config().get(DEEPY_QWEN38_UNCENSORED_KEY, True):
+            path = _resolve_qwen35_checkpoint_file(assets_dir, refusal_files[0], variant=variant)
+            _install_refusal_projection(model, path, features["triton"], strength=LOYAL_6GB_REFUSAL_SCALE if loyal else None)
     # The sm80+ decode fusions were validated on the 27B GGUF; Turing's recurrence takes head counts, layouts and A / log A from the blocks
     # (27B, 9B, 4B; GGUF and Quanto INT8)
     if architecture.chat_format != "inkling2" and features["triton"] and (backend == enhancer_quantization_GGUF and (variant == "27b" or architecture.gdn_decode) or torch.cuda.get_device_capability(0) < (8, 0)):
@@ -1761,7 +1782,7 @@ def load_qwen35_text_prompt_enhancer(
     mtp_draft_vocab_size = spec.get("mtp_draft_vocab_size")
     # row views of GGUF weights: the 9B's quanto INT8 checkpoint keeps drafting over the whole vocabulary
     if enable_mtp and mtp_draft_vocab_size is not None and backend == enhancer_quantization_GGUF:
-        if prism_metadata:
+        if hasattr(model.mtp.lm_head, "prism_transform"):
             from shared.qtypes.prism import PrismFirstRowsLinear
             model.mtp.lm_head = PrismFirstRowsLinear(model.mtp.lm_head, mtp_draft_vocab_size)
         elif draft_candidates_supported(model.mtp.lm_head, mtp_draft_vocab_size):
@@ -1840,7 +1861,18 @@ def load_qwen35_text_prompt_enhancer(
     # MMGP cpuCompute (decoding computes the blocks out of VRAM on the CPU): what the runtime needs beside the weights, for its pinning share
     model._mm_cpu_compute_reserve = architecture.kv_bytes(model, model._deepy_kv_cache_layout if kv_cache_int8 else "", QWEN35_LLM_PLANNED_CONTEXT) + (2 << 30)  # KV cache, activations, vision tower
     context, config = normalize_deepy_context_tokens(get_deepy_config_value(DEEPY_CONTEXT_TOKENS_KEY)), model.config
+    small_gpu = (bool(prism_metadata) and not enable_mtp and block_draft_method is None and allocator.active == "vmm"
+                 and features["graphs"] and runtime.vram_capacity() < 10 * 2**30)
+    if small_gpu and os.environ.get(QWEN35_GROW_KV_ENV) == "1":
+        model._assistant_initial_context = QWEN35_INITIAL_CACHE_TOKENS
+        context = min(context, model._assistant_initial_context)
     model._mm_runtime_vram = architecture.kv_bytes(model, model._deepy_kv_cache_layout if kv_cache_int8 else "", context)  # allocated once the weights are loaded: their first load leaves it free
+    if small_gpu:
+        model._assistant_large_cache_chunk = 512
+        # The first graph recording cannot reclaim weights. Leave room at load for the
+        # recurrent state, graph pools, BLAS workspaces and prefill before MMGP has a
+        # measured workload. Dynamic preload can still keep every layer during decode.
+        model._mm_runtime_vram += QWEN35_LLM_ACTIVATIONS_MB << 20
     if enable_mtp and hasattr(config, "num_key_value_heads"):  # and the drafter's BF16 cache
         model._mm_runtime_vram += 4 * int(config.num_key_value_heads) * int(getattr(config, "head_dim", int(config.hidden_size) // int(config.num_attention_heads))) * context
     if QWEN35_LLM_MAX_PRELOAD_MB:

@@ -28,26 +28,10 @@ def usable_caption(value: Any) -> str | None:
 
 SYSTEM_PROMPT = "# Instruction\nGenerate audio semantic tokens based on the given conditions:\n\n"
 MUSIC_TOKEN_RATE_HZ = 25
-# Initial estimates only. LMGP can grow the cache for denser notation.
-ABC_HEADER_TOKENS = 64
-ABC_TOKENS_PER_SECOND = 10
-ABC_TOKENS_PER_BEAT = 4
 MUSIC_TOKEN_VOCAB = 32_768
 MIN_AUTOMATIC_DURATION_SECONDS = 30
 MAX_DURATION_SECONDS = 600
 COT_RETRY_SEED_STRIDE = 1_000_003
-
-
-def abc_cache_tokens(duration, bpm):
-    """Allow for faster scores without raising the reservation for slower songs."""
-    rate = ABC_TOKENS_PER_SECOND
-    try:
-        tempo = float(bpm)
-    except (TypeError, ValueError, OverflowError):
-        tempo = 0
-    if 0 < tempo <= 300:
-        rate = max(rate, tempo * ABC_TOKENS_PER_BEAT / 60)
-    return ABC_HEADER_TOKENS + math.ceil(duration * rate)
 
 
 def is_instrumental_lyric(value: Any) -> bool:
@@ -143,6 +127,19 @@ def replace_cot_field(cot_text: str, key: str, value: str) -> str:
 PLAN_FIELDS = ("bpm", "caption", "duration", "keyscale", "language", "timesignature")
 
 
+def _given_fields(given, start=0):
+    """Write consecutive supplied fields up to the next model choice."""
+    prefix = ""
+    for key in PLAN_FIELDS[start:]:
+        if key not in given:
+            break
+        prefix += f"{key}: {given[key]}\n"
+        if key == "caption" and "duration" not in given:
+            # A bare newline invites an indented continuation of the already closed YAML string.
+            return prefix + "duration:"
+    return prefix
+
+
 def given_plan_prefix(text, given):
     """Where the plan written so far departs from the given field values.
 
@@ -152,7 +149,7 @@ def given_plan_prefix(text, given):
     None when every given field reads as given.
     """
     fields = [(m.start(), m.group(1), m.group(2).strip()) for m in re.finditer(r"(?m)^([a-z_]+):(.*)$", text)]
-    for key in PLAN_FIELDS:
+    for index, key in enumerate(PLAN_FIELDS):
         if key not in given:
             continue
         written = next((f for f in fields if f[1] == key), None)
@@ -162,9 +159,9 @@ def given_plan_prefix(text, given):
             cut = written[0]
         else:
             # A missing field goes before the first field that follows it in the plan.
-            later = [f[0] for f in fields if f[1] in PLAN_FIELDS and PLAN_FIELDS.index(f[1]) > PLAN_FIELDS.index(key)]
+            later = [f[0] for f in fields if f[1] in PLAN_FIELDS[index + 1:]]
             cut = min(later) if later else text.index("</think>")
-        return text[:cut] + f"{key}: {given[key]}\n"
+        return text[:cut] + _given_fields(given, index)
     return None
 
 
@@ -244,7 +241,7 @@ class Composer:
         self.abort = abort
         self.early_stop = early_stop
 
-    def sample(self, stage, text, limit, seed, recipe, *, initial_tokens=512):
+    def sample(self, stage, text, limit, seed, recipe):
         prefix = self.tokens.encode(text)
         if len(prefix) + limit > CONTEXT:
             raise ValueError("ACE Music context exceeded. Shorten the score, lyrics or maximum duration.")
@@ -261,13 +258,11 @@ class Composer:
 
         with PhaseProgress(limit, title, "tokens") as progress:
             try:
-                # LMGP adds the actual prefix and rounds to pages. The generation
-                # limit stays independent of the estimate used to avoid live copies.
+                # every stage runs in the LM runtime of the whole context (FlashLM): its KV cache and CUDA graphs stay from one to the next
                 return self.engine.generate_tokens(
                     prefix, end_token=end, max_tokens=limit, seed=seed, logits_processor=process,
                     callback=lambda **_: progress.advance(), abort_fn=self.abort, progress_label=title,
-                    stop_fn=self.early_stop if stage == "music" else None, stop_min_tokens=2,
-                    initial_cache_tokens=min(limit, initial_tokens))
+                    stop_fn=self.early_stop if stage == "music" else None, stop_min_tokens=2)
             except InterruptedError:
                 if self.abort():
                     raise GenerationAborted
@@ -276,11 +271,7 @@ class Composer:
     def plan(self, chat, score, maximum, seed, fields):
         given = {k: str(v) for k, v in score_metas(score).items()}
         given.update(fields)
-        prefix = ""
-        for key in PLAN_FIELDS:
-            if key not in given:
-                break
-            prefix += f"{key}: {given[key]}\n"
+        prefix = _given_fields(given)
         for attempt in range(5):
             forced = "<think>\n" + prefix if prefix else ""
             for _ in range(len(given) + 1):
@@ -319,17 +310,14 @@ class Composer:
                    f"{condition.bpm or 'Auto'} BPM, {condition.keyscale or 'auto key'}, "
                    f"meter {condition.timesignature or 'auto'}, planned duration {duration:g} s")
         if use_abc and not score:
-            ids, _ = self.sample("abc", chat + plan + "\n<abc>\n", 8192, seed, (.7, 30, .9, 1.005, 100),
-                                 initial_tokens=abc_cache_tokens(duration, condition.bpm))
+            ids, _ = self.sample("abc", chat + plan + "\n<abc>\n", 8192, seed, (.7, 30, .9, 1.005, 100))
             body, closed, _ = self.tokens.decode(ids).partition("</abc>")
             score = body.rstrip() if closed else completed_abc_prefix(body)
             if not score:
                 chat = chat_for(False)
         prefix = chat + plan + ("\n<abc>\n" + score.rstrip() + "\n</abc>" if score else "") + "\n\n"
         budget = duration if "duration" in fields else maximum
-        ids, _ = self.sample("music", prefix, math.floor(budget * MUSIC_TOKEN_RATE_HZ), seed + 1,
-                             (temperature, top_k, top_p, 1.2, 50),
-                             initial_tokens=math.ceil(duration * MUSIC_TOKEN_RATE_HZ))
+        ids, _ = self.sample("music", prefix, math.floor(budget * MUSIC_TOKEN_RATE_HZ), seed + 1, (temperature, top_k, top_p, 1.2, 50))
         if not ids or any(not MUSIC_START <= code < MUSIC_START + MUSIC_TOKEN_VOCAB for code in ids):
             raise ValueError("ACE Music returned no usable music codes.")
         return [code - MUSIC_START for code in ids], condition, score

@@ -89,7 +89,7 @@ python wgp.py --profile 5
 
 # Enable swap file (OS level)
 ```
-To use less reserved RAM while keeping most of the speed of profile 4, lower *Configuration / RAM/VRAM Management / Reserved RAM for Pinning* and keep *Smart Memory Pinning* On: what no longer fits still reaches the GPU almost as fast (see [Smart Memory Pinning](CLI.md#smart-memory-pinning)).
+To reduce RAM use with Profile 4, lower *Configuration / RAM/VRAM Management / Reserved RAM for Pinning*. WanGP automatically uses [Smart Memory Pinning](CLI.md#smart-memory-pinning) to keep transfers fast for the remaining blocks.
 
 ## Performance Issues
 
@@ -97,7 +97,7 @@ To use less reserved RAM while keeping most of the speed of profile 4, lower *Co
 
 #### General Optimization
 ```bash
-# Enable compilation (requires Triton)
+# Enable CUDA Graphs (already on unless you disabled them)
 python wgp.py --compile
 
 # Use faster attention
@@ -249,6 +249,17 @@ kill <PID>
 2. Try different network
 3. Use `--listen` with port forwarding
 4. Check firewall settings
+
+### The Queue Was Lost After a Crash
+
+WanGP saves the queue to `queue.zip` when you quit and reloads it at the next start, but a crash, a forced stop or a PC restart skips that save. To keep the queue across these, set **Configuration > General > Save the Queue** to **Task by Task**:
+
+- Each task is saved in its own file, in the `queue_tasks` folder next to `wgp_config.json`, as it joins the queue. Its file is deleted once the task has been processed or removed from the queue.
+- At the next start, the tasks still pending come back in their order. The task that was running starts again from the beginning.
+- When a generation fails, the pending tasks keep their files and come back at the next start, and the error queue (**Save Queue if Crash during Generation**) holds only the failed task, to retry or report it.
+- Adding or reordering tasks takes a little longer, more with large attachments (images, videos, audio), since they are saved with each task: media used by several tasks are stored once per task. Switching back to **When WanGP Closes** deletes the saved task files.
+
+To arrange a reloaded queue before anything runs (to remove a task that keeps failing, for example), start WanGP with `--paused`: the queue waits, every task can be moved or removed in **Queue Management**, and **Resume** starts it.
 
 ## Quality Issues
 

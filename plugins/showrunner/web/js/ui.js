@@ -86,6 +86,25 @@ export function shotRefs(text, shots, cast = [], versions = []) {
     return index < 0 ? match : `<span class="shot-ref" title="${esc(shots[index].title || '')} (${match})">shot ${index + 1}</span>`;
   });
 }
+// Takes from the same prompt can have identical shortened filenames.
+export function inspectionLabel(tool, shots) {
+  let label = tool.label || tool.name || '';
+  const action = /^Inspect (?:Mid-Res )?Video\b/.exec(label);
+  if (!action) return label;
+  if (tool.media_id) {
+    const matches = [];
+    for (const shot of shots) shot.takes.forEach((take, index) => {
+      if (take.media === tool.media_id) matches.push(`${shot.id} · Take ${index + 1}`);
+    });
+    if (matches.length === 1) {
+      const range = label.match(/ from [\d.]+s to [\d.]+s$/)?.[0] || '';
+      label = `${action[0]} · ${matches[0]}${range}`;
+    } else if (label.includes('…')) label = label.replace(action[0], `${action[0]} ${tool.media_id.slice('visual:'.length)} ·`);
+  }
+  const detail = tool.status === 'running' && tool.status_text;
+  return detail && !['Preparing', 'Running'].includes(detail) ? `${label} · ${detail}` : label;
+}
+
 // "Mia, the lead singer": what the Add dialogs ask for, a name and a role.
 export function personFields(text) {
   const [name, ...role] = text.trim().split(',');
@@ -221,7 +240,7 @@ export function shootEstimate(shots, rates) {
   }
   if (!timed) return untimed ? 'Time estimate after the first take' : '';
   const minutes = Math.max(1, Math.round(seconds / 60));
-  return `about ${minutes < 90 ? `${minutes} min` : `${(seconds / 3600).toFixed(1)} h`}${untimed ? `, plus ${count(untimed, 'shot')} not timed yet` : ''}`;
+  return `renders about ${minutes < 90 ? `${minutes} min` : `${(seconds / 3600).toFixed(1)} h`}${untimed ? `, plus ${count(untimed, 'shot')} not timed yet` : ''}`;  // the showrunner's own work comes on top
 }
 
 export function ago(timestamp) {
@@ -264,8 +283,10 @@ export function aspectValue(aspect) {
 }
 
 export function toast(message, kind = 'info', timeout = 3800) {
-  const element = h(`<div class="toast ${kind}">${icon(kind === 'error' ? 'alert' : kind === 'ok' ? 'check' : 'info')}<span>${esc(message)}</span></div>`);
-  document.getElementById('toasts').append(element);
+  const element = h(`<div class="toast ${kind}">${icon(kind === 'error' ? 'alert' : kind === 'ok' ? 'check' : 'info')}<span>${esc(message)}</span></div>`), root = document.getElementById('toasts');
+  const bars = [...document.querySelectorAll('.bin, .cta-bar')].map(bar => bar.getBoundingClientRect()).filter(rect => rect.height && rect.bottom > innerHeight - 260 && rect.top < innerHeight);
+  root.style.bottom = `${bars.length ? Math.max(18, innerHeight - Math.min(...bars.map(rect => rect.top)) + 10) : 18}px`;  // above the media bin and the turn bar, which it would hide
+  root.append(element);
   setTimeout(() => { element.style.opacity = '0'; element.style.transition = 'opacity .3s'; setTimeout(() => element.remove(), 320); }, timeout);
 }
 

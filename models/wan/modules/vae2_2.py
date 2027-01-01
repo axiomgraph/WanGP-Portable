@@ -897,9 +897,11 @@ class WanVAE_(nn.Module):
         for i in range(iter_):
             self._enc_conv_idx = [0]
             if i == 0:
+                # The fast encoder reads no history on the first frame. A still has no next call
+                # to consume its per-layer history (e.g. Avatar's feedback image at every chunk).
                 out_list.append(self.encoder(
                     x[:, :, :1, :, :],
-                    feat_cache=self._enc_feat_map,
+                    feat_cache=None if t == 1 and _use_fast(x) else self._enc_feat_map,
                     feat_idx=self._enc_conv_idx))
             elif any_end_frame and i== iter_ -1:
                 out_list.append(self.encoder(
@@ -1223,7 +1225,7 @@ class WanVAE_(nn.Module):
         self._enc_feat_map = [None] * self._enc_conv_num
 
 
-def _video_vae(pretrained_path=None, z_dim=16, dim=160, device="cpu", *, dtype, decoder_path=None, **kwargs):
+def _video_vae(pretrained_path=None, z_dim=16, dim=160, device="cpu", *, dtype, decoder_path=None, encoder_only=False, **kwargs):
     # params
     cfg = dict(
         dim=dim,
@@ -1249,7 +1251,13 @@ def _video_vae(pretrained_path=None, z_dim=16, dim=160, device="cpu", *, dtype, 
     # model.to(torch.bfloat16)
     # offload.save_model(model, "Wan_vae_2_2_bf16.safetensors")
     preprocess_sd = None
-    if decoder_path is not None:  # this VAE's encoder with another decoder (a distilled one: its own decoder and conv2 weights)
+    if encoder_only:
+        # A separate streaming decoder consumes normalized latents directly.
+        model.decoder = nn.Identity()
+        model.conv2 = None
+        def preprocess_sd(state_dict):
+            return {k: v for k, v in state_dict.items() if not k.startswith(("decoder.", "conv2."))}
+    elif decoder_path is not None:  # this VAE's encoder with another decoder (a distilled one: its own decoder and conv2 weights)
         def preprocess_sd(state_dict):
             from safetensors.torch import load_file
             return {**{k: v for k, v in state_dict.items() if not k.startswith(("decoder.", "conv2."))}, **load_file(decoder_path)}
@@ -1272,6 +1280,7 @@ class Wan2_2_VAE:
         device="cuda",
         decoder_path=None,
         dec_dim=256,
+        encoder_only=False,
     ):
 
         self.dtype = dtype
@@ -1398,6 +1407,7 @@ class Wan2_2_VAE:
                 temperal_downsample=temperal_downsample,
                 decoder_path=decoder_path,
                 dec_dim=dec_dim,
+                encoder_only=encoder_only,
             ).eval().requires_grad_(False).to(device))
         
         self.model._model_dtype = dtype

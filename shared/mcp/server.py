@@ -84,6 +84,7 @@ _TOOLBOX_ACTIONS = {
     "resize_crop",
     "side_by_side",
     "render_3d_views",
+    "scene_objects",
     # render_3d_screenplay: hidden with its task (tool_settings.HIDDEN_TOOL_IDS)
     "draw_svg",
     "merge_videos",
@@ -113,6 +114,7 @@ _TOOLBOX_MEDIA_PARAMETERS = {
     "resize_crop": ("media_id",),
     "side_by_side": ("media_ids",),
     "render_3d_views": ("media_id",),
+    "scene_objects": ("media_id",),
     "merge_videos": ("media_ids",),
     "get_media_details": ("media_id",),
     "image_channels": ("media_id",),
@@ -367,12 +369,14 @@ def _prune_deleted_gallery_files(session, source: Path, assistant_session) -> bo
     return changed
 
 
-def _gallery_records(session, media_type: str = "all", limit: int = 50, *, viewed: bool = False) -> list[dict[str, Any]]:
-    """viewed registers only the selection of the gallery shown in WanGP: the user's, for an agent recording elsewhere."""
+def _gallery_records(session, media_type: str = "all", limit: int | None = 50, *, viewed: bool = False, selected_only: bool = False, exact_path: str | None = None) -> list[dict[str, Any]]:
+    """Refresh all IDs before filtering. Internal lookups can omit pagination with limit=None.
+    viewed registers only the selection of the gallery shown in WanGP: the user's, for an agent recording elsewhere."""
     requested_type = str(media_type or "all").strip().lower()
     if requested_type not in {"all", "image", "video", "audio", "3d", "world"}:
         raise ValueError("media_type must be all, image, video, audio, 3d, or world")
-    limit = max(1, min(int(limit), 500))
+    if limit is not None:
+        limit = max(1, min(int(limit), 500))
     gen = session._state["gen"]
     current_records = []
     workspace_id = getattr(session, '_workspace_id', None)
@@ -421,8 +425,11 @@ def _gallery_records(session, media_type: str = "all", limit: int = 50, *, viewe
             for media_id in ids:
                 history.pop(media_id, None)
             history[record["media_id"]] = copy.deepcopy(record)
-        records = [copy.deepcopy(record) for record in history.values() if requested_type == "all" or record["media_type"] == requested_type]
-    return records[-limit:]
+        records = [record for record in history.values()
+                   if (requested_type == "all" or record["media_type"] == requested_type)
+                   and (not selected_only or record["selected"])
+                   and (exact_path is None or record["path"] == exact_path)]
+        return copy.deepcopy(records if limit is None else records[-limit:])
 
 
 def _compact_gallery_stats(media_type: str, path: str) -> dict[str, Any]:
@@ -494,6 +501,8 @@ def _compact_gallery_record(record: dict[str, Any]) -> dict[str, Any]:
         "selected": bool(record.get("selected", False)),
         "in_gallery": bool(record.get("in_gallery", False)),
     }
+    if settings.get("gallery_title"):
+        result["title"] = result["description"] = settings["gallery_title"]
     if record.get("current_time_seconds") is not None:
         result["current_time_seconds"] = record["current_time_seconds"]
     if settings.get("output_role"):
@@ -583,7 +592,7 @@ def _compact_model_metadata(records: list[dict[str, Any]]) -> list[dict[str, Any
 def _compact_deepy_model_metadata(record: dict[str, Any]) -> dict[str, Any]:
     compact = {key: copy.deepcopy(record[key]) for key in ("model_type", "name", "family", "family_label", "base_model_type", "finetune", "main_output", "outputs", "inputs") if record.get(key) not in (None, "", [], {})}
     compact["capabilities"] = [key for key, enabled in record.get("capabilities", {}).items() if enabled]
-    compact.update({key: copy.deepcopy(record[key]) for key in ("accelerated", "size", "specialities", "video_edit", "matched_specialities", "unmatched_specialities", "word_matches", "substring_matches", "resolution_budget", "resolution_budget_tiled", "resolution_min", "max_width", "max_height", "lock_resolutions", "allowed_resolutions", "vae_block_size", "resolution_assessment") if key in record})
+    compact.update({key: copy.deepcopy(record[key]) for key in ("installed", "accelerated", "size", "specialities", "video_edit", "matched_specialities", "unmatched_specialities", "word_matches", "substring_matches", "max_duration_seconds", "resolution_budget", "resolution_budget_tiled", "resolution_min", "max_width", "max_height", "lock_resolutions", "allowed_resolutions", "vae_block_size", "resolution_assessment") if key in record})
     if record.get("sliding_window") and "sliding_window" not in compact["capabilities"]:
         compact["capabilities"].append("sliding_window")
     compact["media_inputs"] = {kind: copy.deepcopy(values) if kind == "custom_file" else [key for key, enabled in values.items() if enabled] for kind, values in record.get("media_inputs", {}).items() if isinstance(values, dict) and any(values.values())}
@@ -638,7 +647,8 @@ def _deepy_ui_settings(session) -> dict[str, Any]:
     from shared.deepy import ui_settings as deepy_ui_settings
 
     assistant_session = session._state.get("assistant_session")
-    live_settings = getattr(assistant_session, "tool_ui_settings", None)
+    provider = getattr(session, "_deepy_download_settings", None)
+    live_settings = provider() if provider else getattr(assistant_session, "tool_ui_settings", None)
     return deepy_ui_settings.normalize_assistant_tool_ui_settings(**live_settings) if isinstance(live_settings, dict) and live_settings else deepy_ui_settings.get_persisted_assistant_tool_ui_settings()
 
 
@@ -651,11 +661,13 @@ def _deepy_template_defaults(session) -> dict[str, str]:
 
 def _deepy_template_catalog(session, tool_id: str | None = None) -> list[dict[str, Any]]:
     from shared.deepy import tool_settings as deepy_tool_settings
+    from shared.deepy.model_downloads import for_session
 
     requested_tool = str(tool_id or "").strip()
     if requested_tool and requested_tool not in deepy_tool_settings.GENERATION_TOOL_IDS:
         raise ValueError(f"tool_id must be one of: {', '.join(deepy_tool_settings.GENERATION_TOOL_IDS)}")
     defaults = _deepy_template_defaults(session)
+    access = for_session(session)
     tool_ids = [requested_tool] if requested_tool else list(deepy_tool_settings.GENERATION_TOOL_IDS)
     catalog = []
     for one_tool_id in tool_ids:
@@ -663,7 +675,10 @@ def _deepy_template_catalog(session, tool_id: str | None = None) -> list[dict[st
         templates = [
             {"template": variant, "label": label, "default": variant == default_template}
             for label, variant in deepy_tool_settings.list_tool_variant_choices(one_tool_id, current_variant=default_template)
+            if access is None or access.visible(deepy_tool_settings.load_tool_preset(one_tool_id, variant)["model_type"])
         ]
+        if access is not None and not any(item["default"] for item in templates):
+            default_template = None
         catalog.append({"tool_id": one_tool_id, "label": deepy_tool_settings.TOOL_DISPLAY_NAMES[one_tool_id], "default_template": default_template, "templates": templates})
     return catalog
 
@@ -737,14 +752,24 @@ def _relevant_deepy_general_properties(tool_id: str, general_properties: dict[st
 
 def _deepy_template_settings(session, tool_id: str, template: str) -> dict[str, Any]:
     from shared.deepy import tool_settings as deepy_tool_settings
+    from shared.deepy.model_downloads import for_session
 
-    catalog = _deepy_template_catalog(session, tool_id=tool_id)[0]
+    defaults = _deepy_template_defaults(session)
+    if tool_id not in defaults:
+        raise ValueError(f"tool_id must be one of: {', '.join(defaults)}")
+    default_template = defaults[tool_id]
     requested_template = str(template or "").strip()
-    resolved_template = catalog["default_template"] if requested_template.casefold() == "default" else deepy_tool_settings.find_tool_variant(tool_id, requested_template, current_variant=catalog["default_template"])
+    resolved_template = default_template if requested_template.casefold() == "default" else deepy_tool_settings.find_tool_variant(tool_id, requested_template, current_variant=default_template)
     if resolved_template is None:
         owners = [tool for tool in deepy_tool_settings.GENERATION_TOOL_IDS if deepy_tool_settings.find_tool_variant(tool, requested_template)]
         raise ValueError(f"Unknown Deepy template '{template}' for tool '{tool_id}'." + (f" It belongs to {owners[0]}: write '{owners[0]}/{requested_template}'." if owners else ""))
-    template_settings = session.merge_settings_with_defaults(deepy_tool_settings.clone_tool_preset(tool_id, resolved_template))
+    preset = deepy_tool_settings.clone_tool_preset(tool_id, resolved_template)
+    access = for_session(session)
+    if access is not None:
+        access.require(preset["model_type"], template=f"{tool_id}/{resolved_template}")
+        if resolved_template != default_template and not access.visible(deepy_tool_settings.load_tool_preset(tool_id, default_template)["model_type"]):
+            default_template = None
+    template_settings = session.merge_settings_with_defaults(preset)
     general_properties = _deepy_general_properties(session)
     effective_settings = session.prepare_settings_for_export(template_settings)
     if not general_properties["use_template_properties"]:
@@ -753,8 +778,8 @@ def _deepy_template_settings(session, tool_id: str, template: str) -> dict[str, 
     result = {
         "tool_id": tool_id,
         "template": resolved_template,
-        "default": resolved_template == catalog["default_template"],
-        "default_template": catalog["default_template"],
+        "default": resolved_template == default_template,
+        "default_template": default_template,
         "general_properties_active": not general_properties["use_template_properties"] and tool_id in _DEEPY_VISUAL_TOOL_IDS | _DEEPY_AUDIO_TOOL_IDS,
         "settings": _json_safe(effective_settings),
     }
@@ -1008,7 +1033,7 @@ def _register_gallery_media(session, path: str) -> dict[str, Any]:
                 index = len(paths) - 1
             if gen is session._state["gen"]:  # an agent recording in the background leaves the selection to the user
                 gen[selected_key] = index
-    return next(record for record in _gallery_records(session, limit=500) if record["path"] == resolved_path)
+    return _gallery_records(session, exact_path=resolved_path, limit=1)[0]
 
 
 class _MediaTransferStore:
@@ -1230,6 +1255,8 @@ def _toolbox_discovery(toolbox, allow_read_file_system: bool = False) -> list[di
                 maximum = int(parameter.get("maxItems", 0) or 0)
                 plural_description = f"One to {maximum} media IDs returned by wangp_list_gallery" if maximum > 0 else "Media IDs returned by wangp_list_gallery"
                 parameter["description"] = f"{plural_description if plural else 'A media ID returned by wangp_list_gallery'}" + (" or authorized existing server paths." if allow_read_file_system and plural else " or an authorized existing server path." if allow_read_file_system else ". Direct filesystem paths are disabled for this server.")
+        if name == "scene_objects" and getattr(getattr(toolbox, "file_access_policy_override", None), "workspace", None):
+            function["parameters"]["properties"]["media_id"]["description"] = "SAM 3D scene ID from the Gallery or a previous edit, or a GLB path such as @documents/scene/step1.glb."
         if name == "inspect_media":
             nested_media_id = function.get("parameters", {}).get("properties", {}).get("media_inputs", {}).get("items", {}).get("properties", {}).get("media_id")
             if isinstance(nested_media_id, dict):
@@ -1249,6 +1276,15 @@ def _resolve_toolbox_arguments(session, toolbox, action: str, arguments: dict[st
         value = value.strip()
         if not value or media_registry.get_media_record(toolbox.session, value) is not None:
             return value
+        # A draft has a public media ID but no Gallery entry. Only reuse it in its own workspace.
+        workspace = getattr(file_access_policy, "workspace", None)
+        if workspace is not None and _is_media_id(value):
+            for record in toolbox.session.media_registry:
+                if value.lower() in (record.get("settings") or {}).get("gallery_media_ids", ()):
+                    path = Path(record["path"]).resolve()
+                    if path.is_relative_to(workspace):
+                        file_access_policy.require_read(path, file=True)
+                        return record["media_id"]
         base, _, part = value.partition("|")
         base_record = media_registry.get_media_record(toolbox.session, base.strip()) if part.strip() else None
         if base_record is not None:  # a part of the session's own media
@@ -1305,7 +1341,7 @@ def _resolve_toolbox_arguments(session, toolbox, action: str, arguments: dict[st
 
 
 def _register_toolbox_result_media(session, result: Any) -> Any:
-    if not isinstance(result, dict):
+    if not isinstance(result, dict) or result.get("gallery") is False:
         return result
     output_paths = []
     if isinstance(result.get("output_file"), str) and result["output_file"].strip():
@@ -1414,7 +1450,7 @@ def _compact_job_snapshot(snapshot: dict[str, Any], *, keep_webui: bool = False,
             if not keep_paths and {Path(path).name for path in result.get("generated_files", [])} <= {item["filename"] if "filename" in item else Path(item["path"]).name for item in result.get("gallery_items", [])}:
                 compact["result"] = {key: value for key, value in result.items() if key != "generated_files"}
             if result.get("success") and any(item.get("media_type") == "3d" for item in result.get("gallery_items", [])):  # the way to look at a new 3D asset
-                compact["next"] = "Look at a 3D asset with wangp_toolbox render_3d_views: named views or angles, frame_no for an animation frame, turntable_s for a turntable video."
+                compact["next"] = "Look at a 3D asset with wangp_toolbox render_3d_views: named views or angles, frame_no for an animation frame, turntable_s for a turntable video. For SAM 3D Objects, scene_objects with media_id lists editable parts."
     elif isinstance(progress, dict) and isinstance(progress.get("status"), str):
         compact["progress"] = {**progress, "status": _UI_PROMPT_COUNTER.sub("", progress["status"])}  # the counter numbers the whole UI queue, not this job's tasks
     return compact
@@ -1477,7 +1513,7 @@ class _JobRecord:
         generated_paths = {(self.session._root / path).resolve() for path in result["generated_files"]}
         result["gallery_items"] = []
         if generated_paths:
-            for record in _gallery_records(self.session, limit=500):
+            for record in _gallery_records(self.session, limit=None):
                 if (self.session._root / record["path"]).resolve() in generated_paths:
                     path = None if self.file_store is None or self.file_store.policy is None else self.file_store.policy.virtualize_path((self.session._root / record["path"]).resolve())
                     item = _output_record(_compact_gallery_record(record), path)
@@ -1693,15 +1729,17 @@ def build_server_for_session(session, settings: dict[str, Any] | None = None, to
         raise RuntimeError("WanGP MCP server requires the 'mcp' Python package. Install project requirements or run `pip install mcp`.") from exc
 
     jobs = _JobStore(session)
+    plugin_id = getattr(session, "_deepy_plugin_id", "")
     agent_instructions = None
     routing_instructions = ""
     if api_version == "2.1":
-        from .plugin_toolbox import instructions as plugin_toolbox_instructions
+        from .plugin_toolbox import active_toolboxes, instructions as plugin_toolbox_instructions
         from .skills import SkillStore, skill_mcp
 
         skills = SkillStore(session._root / "user_skills")
         # The enabled plugins' routing and the user's skills, for Prime and external agents alike, taken once per server (a Prime session)
-        routing_instructions = "\n\n".join(part for part in (plugin_toolbox_instructions(), skills.instructions()) if part)
+        plugin_guide = plugin_toolbox_instructions(active_toolboxes(plugin_id)) if getattr(session, "_deepy_plugin_toolboxes", True) else ""
+        routing_instructions = "\n\n".join(part for part in (plugin_guide, skills.instructions()) if part)
         if not compact_model_tools:  # Prime already carries these rules in its system prompt
             from shared.deepy import load_agent_instructions
             agent_instructions = "\n\n".join(part for part in (_AGENT_INSTRUCTIONS_HEADER, load_agent_instructions(), routing_instructions) if part)
@@ -1965,10 +2003,8 @@ def build_server_for_session(session, settings: dict[str, Any] | None = None, to
     def wangp_list_gallery(media_type: str = "all", limit: int = 50, selected_only: bool = False) -> list[dict[str, Any]]:
         """List compact summaries of current and remembered session Gallery media, including actual video resolution, frame count, FPS, and duration from WanGP's cached media probe. Set selected_only to return only live UI selections. Use media_id with wangp_get_media_settings only when full generation settings are needed."""
 
-        records = _gallery_records(session, media_type=media_type, limit=500 if selected_only else limit)
-        if selected_only:
-            records = [record for record in records if record["selected"]]
-        return [_compact_gallery_record(record) for record in records[-max(1, min(int(limit), 500)):]]
+        records = _gallery_records(session, media_type=media_type, limit=int(limit), selected_only=selected_only)
+        return [_compact_gallery_record(record) for record in records]
 
     @api_tool()
     def wangp_get_media_settings(media_id: str | None = None, path: str | None = None) -> dict[str, Any]:
@@ -2124,6 +2160,8 @@ def build_server_for_session(session, settings: dict[str, Any] | None = None, to
             raise TypeError("source must be a settings dict, task dict, manifest dict, or task list")
         _gallery_records(session, limit=500)
         resolved_source = copy.deepcopy(source)
+        if api_version != "1" or long_text_active:
+            resolved_source = deepy_long_text.resolve_prompt_references(resolved_source, file_access_policy, read_only=api_version != "1")
         if api_version != "1":
             source = resolved_source
             manifest = isinstance(source, dict) and "tasks" in source
@@ -2201,8 +2239,6 @@ def build_server_for_session(session, settings: dict[str, Any] | None = None, to
                 # Agents write final prompts: WanGP's automatic enhancer mode must not rewrite them through a template's or model default's enhancer
                 if compact_model_tools or api_version != "1" and "prompt_enhancer" not in settings and session.get_default_settings(model_type.strip()).get("prompt_enhancer"):
                     settings["prompt_enhancer"] = ""
-        if api_version != "1" or long_text_active:
-            resolved_source = deepy_long_text.resolve_prompt_references(resolved_source, file_access_policy, read_only=api_version != "1")
         return _resolve_generation_media(session, resolved_source, allow_read_file_system, file_access_policy)
 
     @api_tool()
@@ -2249,7 +2285,7 @@ def build_server_for_session(session, settings: dict[str, Any] | None = None, to
 
     from shared.utils.plugins import get_deepy_prime_plugin_tools
 
-    for definition in get_deepy_prime_plugin_tools():
+    for definition in get_deepy_prime_plugin_tools(plugin_id):
         plugin_read_enabled = file_access_policy.mode in {"read", "read_write"} if api_version != "1" else allow_read_file_system
         if definition.requires_file_system and not plugin_read_enabled:
             continue

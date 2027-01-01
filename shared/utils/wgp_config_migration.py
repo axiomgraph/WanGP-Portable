@@ -9,12 +9,12 @@ from postprocessing.seedvc_processor.audio_processor import SeedVCProcessor
 from shared.deepy.config import DEEPY_CONTEXT_TOKENS_KEY, DEEPY_CONTEXT_TOKENS_MIN, DEEPY_ENABLED_KEY, DEEPY_TEMPLATE_CONFIG_MIGRATIONS
 from shared.remote_llm.config import (ENHANCER_FLORENCE_LLAMA32, ENHANCER_FLORENCE_LLAMAJOY, ENHANCER_INKLING2_MINI, ENHANCER_QWEN35_4B, ENHANCER_QWEN35_9B, ENHANCER_QWEN38_27B, ENHANCER_QWEN38_FLASH_NEXT,
                                       ENHANCER_QWEN4_35B_A3B, INKLING2_MINI_VISIBLE, QWEN38_FLASH_NEXT_VISIBLE, QWEN4_35B_A3B_VISIBLE)
-from shared.utils.generation_overrides import ATTENTION_MODE_ALIASES
+from shared.utils.generation_overrides import ATTENTION_MODE_ALIASES, COMPILATION_ALIASES
 
 
 LEGACY_EXTENSIONS_DEFAULTS_MIGRATED_KEY = "_extensions_defaults_migrated"
 EXTENSIONS_DEFAULTS_VERSION_KEY = "extensions_defaults_version"
-EXTENSIONS_DEFAULTS_TARGET_VERSION = Decimal("1.37")
+EXTENSIONS_DEFAULTS_TARGET_VERSION = Decimal("1.42")
 EXTENSIONS_DEFAULTS_TARGET_VERSION_TEXT = str(EXTENSIONS_DEFAULTS_TARGET_VERSION)
 INSTALLED_REMOTE_PLUGINS_KEY = "installed_remote_plugins"
 
@@ -24,7 +24,7 @@ PROMPT_ENHANCER_CHOICES = [
     ("Florence 2 (image captioning) + Llama Joy 8B (uncensored, richer)", ENHANCER_FLORENCE_LLAMAJOY),
     ("Qwen3.5VL Abliterated 4B (recommended, captioning + uncensored text enhancement, vllm accelerated if available)", ENHANCER_QWEN35_4B),
     ("Qwen3.5VL Abliterated 9B (captioning + uncensored high end text enhancement, vllm accelerated if available)", ENHANCER_QWEN35_9B),
-    ("Qwen3.8VL Uncensored 27B by Jonathan Coletti (highest quality, choose GGUF Q2, Q3 or Q4 below)", ENHANCER_QWEN38_27B),
+    ("Qwen3.8VL 27B (Loyal, Bonsai, or uncensored Q2, Q3 and Q4 by Jonathan Coletti)", ENHANCER_QWEN38_27B),
     *([("Qwen3.8VL Flash-Next 125B (80 GB download, 64 GB of RAM)", ENHANCER_QWEN38_FLASH_NEXT)] if QWEN38_FLASH_NEXT_VISIBLE else []),
     *([("Inkling 2 Mini VL Uncensored (fast captioning + uncensored text enhancement, 20 GB download, for 24 GB of VRAM)", ENHANCER_INKLING2_MINI)] if INKLING2_MINI_VISIBLE else []),
     *([("Qwen4 35B-A3B VL (fast captioning + text enhancement, 25 to 33 GB download, for 8 GB of VRAM or more)", ENHANCER_QWEN4_35B_A3B)] if QWEN4_35B_A3B_VISIBLE else []),
@@ -37,6 +37,8 @@ PROMPT_ENHANCER_QWEN_MIN_VRAM_GB = 10
 DEEPY_DEFAULT_ENABLED = 1
 MEDIAFLOW_PLUGIN_ID = "media_flow"
 PLUGIN_ID_MIGRATIONS = {
+    "avatar": "soulmancer",
+    "layers": "wandini",
     "wan2gp-about": "about",
     "wan2gp-configuration": "configuration",
     "wan2gp-downloads": "downloads",
@@ -56,6 +58,8 @@ PLUGIN_ID_MIGRATIONS = {
     "video-mask-creator": "video_mask_creator",
 }
 PROTECTED_PLUGIN_IDS = {
+    "soulmancer",
+    "wandini",
     "about",
     "configuration",
     "downloads",
@@ -242,6 +246,11 @@ def migrate_extension_defaults(server_config, server_config_filename="", *, work
         return False
 
     version = _extension_defaults_version(server_config)
+    welcome = server_config.get("welcome_popup")
+    first_launch = not server_config or (
+        EXTENSIONS_DEFAULTS_VERSION_KEY not in server_config and LEGACY_EXTENSIONS_DEFAULTS_MIGRATED_KEY not in server_config
+        and isinstance(welcome, dict) and welcome.get("new_user") and not server_config.get("enabled_plugins")
+    )
     prompt_enhancer_default_mode = get_prompt_enhancer_default_mode()
     changed = False
 
@@ -328,10 +337,6 @@ def migrate_extension_defaults(server_config, server_config_filename="", *, work
         server_config.setdefault("inputs_chunker", "off" if _is_off(head_split) else "on")
         changed = True
 
-    if version < Decimal("1.34") and server_config.get("compile") == "cudagraph":  # CUDA graphs only where they save time
-        server_config["compile"] = "auto"
-        changed = True
-
     if version < Decimal("1.35") and server_config.get("attention_mode") in ATTENTION_MODE_ALIASES:  # attention modes that were removed
         server_config["attention_mode"] = ATTENTION_MODE_ALIASES[server_config["attention_mode"]]
         changed = True
@@ -339,6 +344,30 @@ def migrate_extension_defaults(server_config, server_config_filename="", *, work
     if version < Decimal("1.37") and server_config.get("direct_checkpoint_reads") != "auto_cache":  # Direct Checkpoint Reads: Auto - Cache First for every installation
         server_config["direct_checkpoint_reads"] = "auto_cache"
         changed = True
+
+    if version < Decimal("1.38") and server_config.get("prompt_enhancer_quantization") in ("gguf_ptq1", "gguf_ptq1_25"):
+        from shared.deepy.config import DEEPY_QWEN38_UNCENSORED_KEY
+        if DEEPY_QWEN38_UNCENSORED_KEY not in server_config:
+            server_config[DEEPY_QWEN38_UNCENSORED_KEY] = True
+            changed = True
+
+    if version < Decimal("1.39"):
+        from shared.deepy.config import DEEPY_MULTI_SESSION_KEY, DEEPY_MULTI_SESSION_SELECTABLE, normalize_deepy_multi_session
+        if not normalize_deepy_multi_session(server_config.get(DEEPY_MULTI_SESSION_KEY)):
+            server_config[DEEPY_MULTI_SESSION_KEY] = DEEPY_MULTI_SESSION_SELECTABLE
+            changed = True
+
+    if version < Decimal("1.41") and server_config.get("compile") in COMPILATION_ALIASES:  # PyTorch compilation was removed: CUDA graphs
+        server_config["compile"] = COMPILATION_ALIASES[server_config["compile"]]
+        changed = True
+
+    # Mask Generator was the first app after Media Generator. Keep that
+    # position on upgrades, including installs older than versioned defaults.
+    if version < Decimal("1.42") and not first_launch:
+        enabled = server_config.setdefault("enabled_plugins", [])
+        if not any(PLUGIN_ID_MIGRATIONS.get(pid, pid) == "video_mask_creator" for pid in enabled):
+            enabled.insert(0, "video_mask_creator")
+            changed = True
 
     if workspace_root is not None and version < Decimal('1.28'):
         # Also correct 1.27's overly broad skip of stale session lock files.
@@ -350,12 +379,18 @@ def migrate_extension_defaults(server_config, server_config_filename="", *, work
     changed = _migrate_audio_processors_config(server_config, version) or changed
     changed = _migrate_temporal_upsamplers_config(server_config) or changed
     from postprocessing.memory import migrate_config as migrate_postprocessor_memory
+    from postprocessing.selection import migrate_config as migrate_postprocessor_selection
     changed = migrate_postprocessor_memory(server_config) or changed
+    changed = migrate_postprocessor_selection(server_config) or changed
     for path in family_handlers:
         migrate_config = getattr(importlib.import_module(path).family_handler, "migrate_config", None)
         if migrate_config is not None:
             changed = migrate_config(server_config, version) or changed
 
+    for obsolete in ("smart_memory_pinning", "preload_model_policy"):
+        if obsolete in server_config:
+            del server_config[obsolete]
+            changed = True
     if server_config.pop(LEGACY_EXTENSIONS_DEFAULTS_MIGRATED_KEY, None) is not None:
         changed = True
     if server_config.get(EXTENSIONS_DEFAULTS_VERSION_KEY) != EXTENSIONS_DEFAULTS_TARGET_VERSION_TEXT:
@@ -395,6 +430,13 @@ def migrate_bundled_plugin_ids(server_config, server_config_filename="") -> bool
         return False
     changed = _migrate_plugin_id_list(server_config, "enabled_plugins")
     changed = _migrate_plugin_id_list(server_config, "pending_plugin_deletions") or changed
+    changed = _migrate_plugin_id_list(server_config, "bundled_apps_visited") or changed
+    reviewed = server_config.get("bundled_apps_reviewed")
+    if isinstance(reviewed, dict):
+        for old, new in PLUGIN_ID_MIGRATIONS.items():
+            if old in reviewed:
+                reviewed.setdefault(new, reviewed.pop(old))
+                changed = True
     if changed:
         _write_config(server_config, server_config_filename)
     return changed

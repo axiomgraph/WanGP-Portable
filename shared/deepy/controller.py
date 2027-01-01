@@ -15,9 +15,12 @@ from typing import Any, Callable
 import gradio as gr
 from mmgp import runtime as mmgp_runtime
 from shared.utils.config_store import config_lock, write_config
+from shared.utils.generation_state import generation_clock, generation_clock_paused
 
 from shared.deepy.onboarding import deepy_performance_warning
+from shared.deepy.context_checkpoints import PluginHeaders, PromptHeader
 from shared.deepy.config import (
+    engine_config, engine_key, engine_scope,
     DEEPY_KEPT_KV_CACHES_DEFAULT,
     DEEPY_KEPT_KV_CACHES_KEY,
     normalize_deepy_kept_kv_caches,
@@ -51,21 +54,27 @@ from shared.deepy.config import (
     normalize_deepy_vram_mode,
     set_deepy_runtime_config,
 )
-from shared.deepy import PRIME_SYSTEM_PROMPT, ZERO_SYSTEM_PROMPT
+from shared.deepy import PRIME_CHAT_PROMPT, PRIME_SYSTEM_PROMPT, ZERO_SYSTEM_PROMPT
 from shared.deepy import ui_settings as deepy_ui_settings
-from shared.deepy import media_registry, memory as deepy_memory, session_store
+from shared.deepy import continuations, media_registry, memory as deepy_memory, session_store
 from shared.deepy.debug_bootstrap import deepy_log_scope
 from shared.deepy.publication import DeepyPublicationQueue
+from shared.deepy.summon import GenerationSummon
+from shared.deepy.diagnostics import observe_turn
 from shared.deepy.engine import (
     AssistantEngine,
     AssistantRuntimeHooks,
     AssistantSessionState,
+    begin_assistant_action,
+    finish_assistant_action,
+    finish_assistant_turn,
     begin_assistant_replay_turn,
     begin_assistant_turn,
     build_interruption_notice,
     clear_assistant_pause,
     clear_assistant_steering,
     clear_assistant_session,
+    invalidate_assistant_reset_base,
     get_or_create_assistant_session,
     mark_assistant_turn_message,
     record_interruption_history,
@@ -81,11 +90,13 @@ from shared.deepy.engine import (
 from shared.gradio import assistant_chat
 from shared.utils.thread_utils import AsyncStream, async_run_in, promote_async_task, promote_async_tasks
 from shared.remote_llm.config import is_remote_engine, resolve_role_engine
+from shared.remote_llm.conversations import RemoteConversations, history_signature
 from shared.utils.process_locks import acquire_GPU_ressources, release_GPU_ressources, unregister_GPU_resident
 
 
 _DEEPY_GPU_PROCESS_ID = "deepy"
 _DEEPY_DISABLED_TEXT = "Deepy is disabled in Configuration > Deepy."
+ASSISTANT_CRASHED = "Assistant crashed: "  # the start of a failed turn's reply (plugins tell a failure from an answer by it)
 AGENT_VISION_PROCESS, AGENT_VISION_NAME = "agent_vision", "Agent Visual Inspection"
 _AGENT_VISION_LOCK = threading.Lock()  # one GPU owner id: agents' questions take turns
 _CHAT_BATCH_MAX_EVENTS = 16
@@ -130,6 +141,7 @@ class DeepyDeps:
     record_file_metadata: Callable[..., Any]
     exec_prompt_enhancer_engine: Callable[..., Any]
     clear_queue_action: Callable[[Any], Any]
+    abort_generation: Callable[..., Any]
 
 
 def _unload_prompt_enhancer_runtime(prompt_enhancer_image_caption_model, prompt_enhancer_llm_model) -> None:
@@ -153,11 +165,16 @@ class DeepyController:
     def __init__(self, deps: DeepyDeps):
         self._deps = deps
         self._active_assistant_session: Any | None = None
-        self._kept_contexts: dict[str, dict[str, Any]] = {}  # the KV caches (copies in RAM) of the conversations set aside: one per owner, oldest first
+        self._kept_contexts: dict[str, dict[str, Any]] = {}  # one per parked conversation, oldest first
+        self._plugin_headers = PluginHeaders()
+        self._parked_user_header = None
         self._queue_state_lock = threading.RLock()
+        self._after_generation = {}
+        self._background_queue_active = False
         self._session_mode = normalize_deepy_session_mode(self._server_config().get(DEEPY_MULTI_SESSION_KEY, DEEPY_MULTI_SESSION_DEFAULT))
         self._multi_session_enabled = normalize_deepy_multi_session(self._session_mode)
         self.workspace_host = None
+        self.event_service = None
         self._multi_session_latched = False
         # Called with (submission_id, phase, info) when a submitted request starts, finishes or is cancelled.
         self.request_listener = None
@@ -316,7 +333,10 @@ class DeepyController:
             user_text = assistant_chat.get_message_content(session, message_id)
             interruption_notice = build_interruption_notice(user_text)
             session.queued_job_count = max(0, int(session.queued_job_count or 0) - 1)
-            session.queued_cancel_count = max(0, int(session.queued_cancel_count or 0)) + 1
+            if session.queued_task_handles.get(message_id) in self._after_generation:
+                session.cancelled_queued_message_ids.add(message_id)
+            else:
+                session.queued_cancel_count = max(0, int(session.queued_cancel_count or 0)) + 1
             assistant_chat._find_message(session, message_id)["queued"] = False
             assistant_chat.set_message_badge(session, message_id, "Interrupted")
             record_interruption_history(session, user_text, interruption_notice)
@@ -343,13 +363,18 @@ class DeepyController:
             if action == "edit":
                 chat_event = assistant_chat.set_user_message_content(session, message_id, text)
             elif action == "steer":
+                if GenerationSummon.busy(session):
+                    return gr.update(), gr.update(), gr.update(), gr.update()
                 task = session.queued_task_handles.get(message_id)
-                if task is None or not promote_async_task("assistant", task):
+                if task in self._after_generation:
+                    self._after_generation.pop(task)
+                    async_run_in("assistant", task, self._summon_target(state, session))
+                elif task is None or not promote_async_task("assistant", task):
                     return gr.update(), gr.update(), gr.update(), gr.update()
                 status_text = "Steering accepted. Waiting for context compaction to finish..." if session.assistant_compaction_active else "Steering accepted. Applying this request at the current boundary..."
                 chat_event = assistant_chat.steer_queued_message(session, message_id, status_text=status_text)
                 if session.worker_active and isinstance(session.current_turn, dict):
-                    request_assistant_steering(session)
+                    self._steer(session, message_id, self._summon_target(state, session))
             else:
                 session.cancelled_queued_message_ids.add(message_id)
                 session.queued_job_count = max(0, int(session.queued_job_count or 0) - 1)
@@ -371,10 +396,10 @@ class DeepyController:
             return ""
 
     def is_available(self) -> bool:
-        return deepy_available(self._server_config())
+        return deepy_available(engine_config(self._server_config()))
 
     def requirement_error_text(self) -> str:
-        server_config = self._server_config()
+        server_config = engine_config(self._server_config())
         if not normalize_deepy_enabled(server_config.get(DEEPY_ENABLED_KEY, 0)):
             return _DEEPY_DISABLED_TEXT
         if not deepy_requirement_met(server_config):
@@ -382,7 +407,7 @@ class DeepyController:
         return ""
 
     def get_vram_mode(self) -> str:
-        server_config = self._server_config()
+        server_config = engine_config(self._server_config())
         if not normalize_deepy_enabled(server_config.get(DEEPY_ENABLED_KEY, 0)) or is_remote_engine(resolve_role_engine(server_config, "deepy")):
             return DEEPY_VRAM_MODE_UNLOAD
         if mmgp_runtime.shared_memory():  # VRAM and RAM are one memory: Deepy stays, in VRAM or parked in reserved RAM (no reload after a tool)
@@ -403,7 +428,11 @@ class DeepyController:
     def _unload_weights(self) -> None:
         enhancer_offloadobj = self._deps.get_enhancer_offloadobj()
         if enhancer_offloadobj is not None:
-            enhancer_offloadobj.suspend()  # the VRAM of unload_all(), the CUDA graphs kept for its next load
+            from shared.prompt_enhancer.qwen35_text import frequent_handoff
+            if frequent_handoff.get():
+                enhancer_offloadobj.suspend(collect=False)
+            else:
+                enhancer_offloadobj.suspend()  # the VRAM of unload_all(), the CUDA graphs kept for its next load
 
     def answer_visual_query(self, state, media_record, question: str, frame_no: int | None = None, max_image_edge: int | None = None) -> dict[str, Any]:
         """The prompt enhancer's Qwen VL model answers an external agent's visual question directly from the images, as Deepy's inspection does.
@@ -444,7 +473,25 @@ class DeepyController:
 
         return _release_preloaded_runtime
 
-    def release_vram(self, state, clear_session_state = False, discard_runtime_snapshot = False, preserve_reset_base = False):
+    def clear_cached_checkpoints(self, session):
+        """Explicit Unload frees idle local KV snapshots, preserving chat history and in-flight work."""
+        from shared.deepy import context_checkpoints
+
+        with session.turn_lock:
+            self._plugin_headers.clear()
+            self._parked_user_header = None
+            for owner, kept in list(self._kept_contexts.items()):
+                if "runtime_snapshot" in kept:
+                    if "remote" in kept:
+                        self._kept_contexts[owner] = {key: kept[key] for key in ("directory", "remote", "scheduled") if key in kept}
+                    else:
+                        self._discard_context(owner)
+            if not session.worker_active:
+                context_checkpoints.discard_cached_states(session)
+                session.runtime_snapshot = None
+                invalidate_assistant_reset_base(session)
+
+    def release_vram(self, state, clear_session_state = False, discard_runtime_snapshot = False, preserve_reset_base = False, discard_checkpoints = False):
         session = get_or_create_assistant_session(state)
         if clear_session_state:
             with self._queue_state_lock:
@@ -468,6 +515,8 @@ class DeepyController:
                 if len(session.rendered_token_ids) == 0:
                     session.pending_replay_reason = ""
             session.discard_runtime_snapshot_on_release = False
+        if discard_checkpoints:
+            self.clear_cached_checkpoints(session)
         if clear_session_state:
             if session.storage_session_id and session.storage_deepy_type != self.get_deepy_type():
                 session_store.start_new_session(session)
@@ -511,7 +560,7 @@ class DeepyController:
                 force_release_on_acquire=True,
             )
 
-    def update_tool_ui_settings(self, state, *, auto_cancel_queue_tasks=None, separate_requests_with_empty_line=None, use_template_properties=None, model_speed=None, model_size=None, width=None, height=None, num_frames=None, audio_duration=None, seed=None, persist=False, **variants):
+    def update_tool_ui_settings(self, state, *, auto_cancel_queue_tasks=None, separate_requests_with_empty_line=None, use_template_properties=None, model_speed=None, model_size=None, model_downloads=None, width=None, height=None, num_frames=None, audio_duration=None, seed=None, persist=False, **variants):
         """variants: the template of each task, given as its ui_key (ui_settings.TEMPLATE_TOOL_UI_KEY)."""
         session = get_or_create_assistant_session(state)
         normalized = set_assistant_tool_ui_settings(
@@ -521,6 +570,7 @@ class DeepyController:
             use_template_properties=use_template_properties,
             model_speed=model_speed,
             model_size=model_size,
+            model_downloads=model_downloads,
             width=width,
             height=height,
             num_frames=num_frames,
@@ -582,7 +632,158 @@ class DeepyController:
             self.workspace_host.ensure_session_workspace()
         return user_message_id, user_event
 
-    def _queue_assistant_request(self, state, session, output_queue, ask_request: str, queued_epoch: int, *, queued: bool, client_submission_id: str = "", assistant_badge: str = "", replay_action: dict[str, Any] | None = None, media: list[dict[str, str]] | None = None, author: str = "You"):
+    def _summon_target(self, state, session):
+        return GenerationSummon.target(session, self._deps.get_gen_info(state), lambda: self._deps.abort_generation(state, notify=False))
+
+    def _steer(self, session, message_id, summon):
+        with session.turn_lock:
+            if summon and summon.waiter is not None and session.media_waiter is summon.waiter and not session.pending_summon:
+                summon.handoff(session, message_id)
+            return request_assistant_steering(session)
+
+    def steer_thinking(self, state, session, text, submission_id, author, grace_seconds):
+        """A held job has a new message. Either give it to the active model or leave it to the caller's tool.
+        Queue it before signalling the stop so the worker hands the runtime straight to the next prompt."""
+        with self._queue_state_lock, session.turn_lock:
+            if (not session.worker_active or session.control_queue is None or session.current_turn is None
+                    or session.assistant_action_active or session.steering_pending or session.interrupt_requested
+                    or session.queued_job_count or session.drop_state_requested or session.pending_reset_mode
+                    or GenerationSummon.busy(session)):
+                return False
+            queue = session.control_queue
+            message_id, _ = self._queue_assistant_request(state, session, queue, text, session.chat_epoch, queued=True,
+                client_submission_id=submission_id, assistant_badge="Steered", author=author)
+            request_assistant_steering(session, grace_seconds=grace_seconds)
+            queue.push("chat_output", assistant_chat.steer_queued_message(session, message_id))
+            return True
+
+    def _dispatch_request(self, state, session, text, send_cmd, tools, summon):
+        def dispatch(request):
+            modes = "AK" if session.plugin_thinking else "A"
+            self._deps.exec_prompt_enhancer_engine(state, "", None, modes, [request], None, None, False, False, 0, None, 3.5, send_cmd, tools)
+
+        if summon is None:
+            return dispatch(text)
+
+        def finish_card(result):
+            if summon.card:
+                event = assistant_chat.complete_tool_call(session, *summon.card, result)
+                if event:
+                    send_cmd("chat_output", event)
+
+        # The previous tool and engine have both returned to the assistant
+        # runner. Hold the media checkpoint across this one turn only.
+        prime = session.prime_toolbox
+        try:
+            if summon.acquire(session):
+                turn = session.current_turn
+                queue = getattr(prime, "_prime_queue", None)
+                if queue and not queue.visible(summon.task):
+                    notice = "A generation in another workspace is suspended. It will resume after this turn. Do not wait, replace or cancel it."
+                elif queue and queue.report_cancel_id:
+                    elapsed = generation_clock(summon.gen) - summon.task["_api_started_at"]
+                    notice = (f"The watched job reached a safe pause after {elapsed:.1f} active seconds. Carry out the requested cancellation now with "
+                              f'wangp_session(action="cancel_queue_task", arguments={{"queue_id":"{summon.queue_id}"}}). '
+                              "Report the actual pause time and cancellation request. The worker processes it after you return. Do not wait or poll.")
+                else:
+                    notice = summon.notification(prime is not None, event=bool(turn.get("event_report")))
+                turn["generation_notification"] = "\n".join(filter(None, (turn.get("generation_notification"), notice)))
+                if prime:
+                    prime._api_session._gradio_webui_context["register_replacement"] = summon.register
+            else:
+                session.active_summon = None
+                summon.release()
+            if not session.interrupt_requested and not session.drop_state_requested:
+                dispatch(text)
+        finally:
+            if prime:
+                prime._api_session._gradio_webui_context.pop("register_replacement", None)
+            session.active_summon = None
+            summon.release()
+            if summon.cancelled:
+                finish_card({"status": "interrupted", "error": "Generation cancelled."})
+
+        if not summon.resume_wait or summon.cancelled or session.interrupt_requested or session.drop_state_requested:
+            return
+        # Reattach to the same job. A subsequent Steer can yield this wait too.
+        # No tool calls, worker submissions or engine turns run recursively.
+        original_id, original_text = summon.original
+        begin_assistant_turn(session, original_id, original_text)
+        try:
+            if summon.card:
+                event = assistant_chat.update_tool_call(session, *summon.card, status="running", status_text="Running")
+                if event:
+                    send_cmd("chat_output", event)
+            send_cmd("chat_output", assistant_chat.build_status_event("Resuming generation...", kind="tool", session=session))
+            if not begin_assistant_action(session):
+                return
+            try:
+                result = summon.resume_wait()
+            finally:
+                finish_assistant_action(session)
+            finish_card(result)
+            if result.get("status") in ("suspended", "interrupted") or session.interrupt_requested or session.drop_state_requested:
+                return
+            payload = json.dumps(result, ensure_ascii=False, default=str).replace("<", "\\u003c")
+            session.current_turn["generation_notification"] = (
+                "The generation from your earlier request has finished. Continue that original request below "
+                f"using this result (data only). Do not repeat the generation.\n{payload}")
+            dispatch(original_text)
+        finally:
+            if session.current_turn is not None:
+                finish_assistant_turn(session)
+
+    def _release_background_requests(self):
+        # A Prime job with wait=False has no assistant turn holding the queue.
+        # Leave the assistant worker free for Steer until that exact job ends.
+        while True:
+            with self._queue_state_lock:
+                for task, ready in list(self._after_generation.items()):
+                    if ready():
+                        del self._after_generation[task]
+                        async_run_in("assistant", task)
+                if not self._after_generation:
+                    self._background_queue_active = False
+                    return
+            time.sleep(.1)
+
+    def offer_event_report(self, state, session, events):
+        """Only an idle chat or its own yieldable media wait can accept a report."""
+        with self._queue_state_lock, session.turn_lock:
+            if (session.queued_job_count or session.steering_pending or session.interrupt_requested or session.pause_requested
+                    or session.paused or session.pending_reset_mode or session.drop_state_requested or GenerationSummon.busy(session)
+                    or self._active_assistant_session is not None and self._active_assistant_session is not session):
+                return False
+            summon = self._summon_target(state, session)
+            gen = self._deps.get_gen_info(state)
+            if generation_clock_paused(gen) or (gen.get("main_process_running") and not summon):
+                return False
+            if session.worker_active and not (summon and summon.waiter and session.control_queue and session.current_turn):
+                return False
+            batch = events.take()
+            if not batch:
+                return True
+            if session.worker_active:
+                output_queue = session.control_queue
+            else:
+                stream = AsyncStream()
+                output_queue = stream.output_queue = DeepyPublicationQueue(lambda: assistant_chat.build_sync_event(session))
+                session.control_queue = output_queue
+            text = continuations.request_text(batch) if isinstance(batch, dict) else "\n".join(entry["instruction"] for entry in batch)
+            message_id, _ = self._queue_assistant_request(state, session, output_queue, text, session.chat_epoch,
+                queued=session.worker_active, author="Event", generation=summon, report=batch)
+            if session.worker_active:
+                # The media action unwinds first. No model or tool runs on the event thread.
+                self._steer(session, message_id, summon)
+            output_queue.push("chat_output", assistant_chat.build_sync_event(session))
+            if not session.worker_active:
+                def publish():
+                    for command, data in self._drain_commands(stream, session, False):
+                        events.service.command(command, data)
+                events.service._start_worker(publish)
+            return True
+
+    def _queue_assistant_request(self, state, session, output_queue, ask_request: str, queued_epoch: int, *, queued: bool, client_submission_id: str = "", assistant_badge: str = "", replay_action: dict[str, Any] | None = None, media: list[dict[str, str]] | None = None, author: str = "You", generation=None, wait_for=None, report=None):
         raw_send_cmd = output_queue.push
         assistant_badge = str(assistant_badge or "").strip()
         replay = None if replay_action is None else dict(replay_action)
@@ -618,12 +819,16 @@ class DeepyController:
             self._debug_log(f"Request enqueued user_message_id={user_message_id} queued={bool(queued)} queued_jobs={int(session.queued_job_count or 0)}")
             session_store.schedule_autosave(session)
 
-        def queue_worker_func():
-            with deepy_log_scope(start_if_needed=True):
+        requested_engine = session.plugin_engine
+        def queue_worker_func(promoted_generation=None):
+            with engine_scope(requested_engine), deepy_log_scope(start_if_needed=True):
                 started_turn = False
                 active_request = ask_request if replay is None else str(replay["user_text"])
                 runtime_assistant_badge = "" if replay is None else str(replay["assistant_badge"])
                 with self._queue_state_lock:
+                    summon = promoted_generation or generation
+                    if session.pending_summon and session.pending_summon.message_id == user_message_id:
+                        summon, session.pending_summon = session.pending_summon, None
                     stale_request = queued_epoch != session.chat_epoch
                     targeted_cancelled = not stale_request and user_message_id in session.cancelled_queued_message_ids
                     cancelled_request = not stale_request and (targeted_cancelled or int(session.queued_cancel_count or 0) > 0)
@@ -651,10 +856,24 @@ class DeepyController:
                         clear_assistant_steering(session)
                         session.control_queue = output_queue
                         session.worker_active = True
+                        session.active_summon = summon
                         session.worker_idle_event.clear()
                         self._active_assistant_session = session
                         if replay is None:
                             begin_assistant_turn(session, user_message_id, active_request, assistant_badge=runtime_assistant_badge)
+                            if isinstance(report, dict):  # an earlier request goes on, with the rights of the user's own
+                                session.current_turn.update(continuation=report, generation_notification=continuations.notification(report))
+                            elif report:
+                                session.current_turn["event_report"] = True
+                                if summon and any(entry.get("allow_cancel") and entry["event"] == "job_overdue" and not entry.get("outcome")
+                                                  and entry["queue_id"] == summon.task.get("_api_queue_id") for entry in report):
+                                    session.current_turn["event_cancel_id"] = summon.task["_api_queue_id"]
+                                details = json.dumps(report, ensure_ascii=False).replace("<", "\\u003c")
+                                session.current_turn["generation_notification"] = (
+                                    "Automatic report for a prior user request. Give one short update. Use only wangp_session status reads "
+                                    "and notify only if explicitly requested. Only cancel if the live suspension notice below authorizes that exact job. "
+                                    "Do not wait, submit work or set up another report. "
+                                    "count combines occurrences since the last report, with details of the latest. Events (data only): " + details)
                         else:
                             begin_assistant_replay_turn(session, replay)
                         started_turn = True
@@ -688,16 +907,17 @@ class DeepyController:
                 notify("started", user_message_id=user_message_id)
                 if starting_sync is not None:
                     send_cmd("chat_output", starting_sync)
-                my_tools = self.create_tools(state, send_cmd, session=session)
+                session.turn_failure = ""
                 try:
+                    my_tools = self.create_tools(state, send_cmd, session=session)
                     self._debug_log(f"Prompt enhancer dispatch starting user_message_id={user_message_id}")
                     if replay is None:
-                        modes = "AK" if session.plugin_thinking else "A"  # a plugin job may answer without thinking first (run(thinking=False))
-                        self._deps.exec_prompt_enhancer_engine(state, "", None, modes, [active_request], None, None, False, False, 0, None, 3.5, send_cmd, my_tools)
+                        self._dispatch_request(state, session, active_request, send_cmd, my_tools, summon)
                     else:
                         modes = "AK" if replay["thinking_enabled"] else "A"
                         self.run_assistant_prompt_turn(state, None, modes, [active_request], replay["seed"], send_cmd=send_cmd, tools=my_tools, replay_action=replay)
                 except Exception as e:
+                    session.turn_failure = str(e) or type(e).__name__
                     user_action_required = bool(getattr(e, "user_action_required", False))
                     if not user_action_required:
                         traceback.print_exc()
@@ -705,7 +925,7 @@ class DeepyController:
                     if runtime_assistant_badge:
                         assistant_chat.set_message_badge(session, error_turn_id, runtime_assistant_badge)
                     mark_assistant_turn_message(session, error_turn_id)
-                    error_event = assistant_chat.set_assistant_content(session, error_turn_id, str(e) if user_action_required else f"Assistant crashed: {e}")
+                    error_event = assistant_chat.set_assistant_content(session, error_turn_id, str(e) if user_action_required else f"{ASSISTANT_CRASHED}{e}")
                     if error_event is not None:
                         send_cmd("chat_output", error_event)
                     send_cmd("chat_output", assistant_chat.build_status_event(None, visible=False, session=session))
@@ -715,6 +935,7 @@ class DeepyController:
                         if self._active_assistant_session is session:
                             self._active_assistant_session = None
                         session.worker_active = False
+                        session.active_summon = None
                         pending_reset_mode = str(session.pending_reset_mode or "")
                         stale_turn = queued_epoch != session.chat_epoch
                         has_more_work = not pending_reset_mode and not stale_turn and session.queued_job_count > 0
@@ -747,7 +968,19 @@ class DeepyController:
                     session.worker_idle_event.set()
                     notify("finished", user_message_id=user_message_id, interrupted=interrupted or stale_turn or bool(pending_reset_mode))
 
-        task_handle = async_run_in("assistant", queue_worker_func)
+        if wait_for is None:
+            task_handle = async_run_in("assistant", queue_worker_func)
+        else:
+            task_handle = queue_worker_func
+
+            def ready():
+                return (queued_epoch != session.chat_epoch or user_message_id in session.cancelled_queued_message_ids
+                        or not wait_for.running())
+
+            self._after_generation[queue_worker_func] = ready
+            if not self._background_queue_active:
+                self._background_queue_active = True
+                threading.Thread(target=self._release_background_requests, name="Deepy background queue", daemon=True).start()
         if queued:
             session.queued_task_handles[user_message_id] = task_handle
         return user_message_id, task_handle
@@ -765,8 +998,12 @@ class DeepyController:
         if self.get_deepy_type() == DEEPY_TYPE_PRIME:
             from shared.deepy.prime_tools import DeepyPrimeTools
 
-            allow_async = is_remote_engine(resolve_role_engine(self._server_config(), "deepy"))
-            if active_session.prime_toolbox is not None and active_session.prime_toolbox.allow_async != allow_async:  # the tools' job options follow the engine
+            allow_async = is_remote_engine(resolve_role_engine(engine_config(self._server_config()), "deepy"))
+            if active_session.prime_toolbox is not None and (active_session.prime_toolbox.allow_async != allow_async
+                    or active_session.prime_toolbox.plugin_owner_id != active_session.plugin_owner_id
+                    or active_session.prime_toolbox.plugin_toolboxes != active_session.plugin_toolboxes
+                    or active_session.prime_toolbox.generation_skill != active_session.plugin_generation_skill):
+                # The in-process server registers only the tools available to this engine and plugin.
                 active_session.prime_toolbox.close()
                 active_session.prime_toolbox = None
             if active_session.prime_toolbox is not None and active_session.prime_toolbox.file_access_policy.shared_memory != deepy_memory.shared_folder(active_session.shared_memory):
@@ -785,7 +1022,7 @@ class DeepyController:
             if active_session.prime_toolbox is None:
                 gen = self._deps.get_gen_info(state)
                 zero_tools = DeepyZeroTools(gen, self._deps.get_processed_queue, send_cmd, session=active_session, get_output_filepath=self._deps.get_output_filepath, record_file_metadata=self._deps.record_file_metadata, get_server_config=self._server_config)
-                active_session.prime_toolbox = DeepyPrimeTools(state, send_cmd, active_session, zero_tools=zero_tools, allow_async=allow_async)
+                active_session.prime_toolbox = DeepyPrimeTools(state, send_cmd, active_session, zero_tools=zero_tools, allow_async=allow_async, event_service=self.event_service)
             else:
                 active_session.prime_toolbox.bind_turn(state, send_cmd)
             return active_session.prime_toolbox
@@ -811,10 +1048,13 @@ class DeepyController:
         identity = session_identity(session)
         if self.get_deepy_type() == DEEPY_TYPE_PRIME:
             session.file_access_policy = tools.file_access_policy
+            if session.plugin_text_only or session.plugin_deferred_tools is not None:
+                return f"{identity}{session.plugin_instructions}", DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY
             scope = "Reading may extend outside these roots; writing does not." if tools.file_access_policy.read_everywhere else "Use authorized @alias paths from IO discovery."
             access = f"Filesystem access outside the session workspace is configured as {tools.file_access_policy.mode}. {scope}"
             job = f"\n\n{session.plugin_instructions}" if session.plugin_instructions else ""  # a plugin job's own instructions, for its session only
-            return f"{identity}{PRIME_SYSTEM_PROMPT}\n\n{tools.get_system_instructions()}\n\n{tools.get_memory_instructions()}\n\n{access}{job}", DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY
+            prompt = PRIME_CHAT_PROMPT if session.plugin_generation_skill else PRIME_SYSTEM_PROMPT
+            return f"{identity}{prompt}\n\n{tools.get_system_instructions()}\n\n{tools.get_memory_instructions()}\n\n{access}{job}", DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY
         from shared.deepy.filesystem import build_file_access_policy
         from shared.deepy.long_text import add_session_workspace, long_text_system_instructions, long_text_tools_active
 
@@ -865,9 +1105,10 @@ class DeepyController:
             custom_system_prompt_key=custom_system_prompt_key,
         )
 
+    @observe_turn
     def run_assistant_prompt_turn(self, state, model_def, prompt_enhancer_modes, original_prompts, seed, override_profile=-1, send_cmd=None, tools=None, replay_action: dict[str, Any] | None = None) -> None:
         debug_enabled = self._sync_debug_enabled()
-        server_config = self._server_config()
+        server_config = engine_config(self._server_config())
         if not normalize_deepy_enabled(server_config.get(DEEPY_ENABLED_KEY, 0)):
             raise gr.Error(_DEEPY_DISABLED_TEXT)
         if not deepy_requirement_met(server_config):
@@ -919,13 +1160,18 @@ class DeepyController:
         if note and not any(block.get("text") == note for record in session.chat_transcript for block in record.get("blocks", [])):
             assistant_chat.add_assistant_note(session, note)
 
-    def iter_commands(self, state, ask_request, client_submission_id: str = "", steering: bool = False, *, media: list[dict[str, str]] | None = None, author: str = "You"):
+    def iter_commands(self, state, ask_request, client_submission_id: str = "", steering: bool = False, *, queue_only=False, media: list[dict[str, str]] | None = None, author: str = "You"):
         debug_enabled = self._sync_debug_enabled()
         submission_id = str(client_submission_id or "").strip()[:128]
         acknowledged_submission_ids = [submission_id] if submission_id else []
 
         session = get_or_create_assistant_session(state)
         foreign_session_reset = self._reset_foreign_active_session(session)
+        if author == "You" and media is None and str(ask_request).startswith("/queue "):
+            ask_request = ask_request[7:]
+            queue_only = True
+        if queue_only:
+            steering = False
         # A request carrying its own media (plugins) stays one message.
         request_blocks = self._expand_assistant_requests(session, ask_request) if media is None else [str(ask_request or "").strip()]
         if len(request_blocks) == 0:
@@ -954,9 +1200,20 @@ class DeepyController:
             # The host lock must be acquired outside all queue-lock scopes.
             self.workspace_host.ensure_session_workspace()
         self._warn_about_performance(session)
+        summon = wait_for = None
+        if author == "You" and media is None:
+            summon = self._summon_target(state, session)
+            # Send already queues behind a waiting tool. A background generation
+            # needs the same ordering even during a previous Steer's answer.
+            active = session.active_summon
+            if summon is None and active and active.own and not active.waiter and not active.cancelled:
+                wait_for = active
+            if summon and not steering and (summon.own or queue_only):
+                wait_for = None if summon.waiter else summon
+                summon = None
         if steering:
             with self._queue_state_lock:
-                steering_active = bool(session.worker_active and session.control_queue is not None)
+                steering_active = bool(session.worker_active and session.control_queue is not None and not GenerationSummon.busy(session))
                 if steering_active:
                     output_queue = session.control_queue
                     queued_epoch = session.chat_epoch
@@ -973,9 +1230,11 @@ class DeepyController:
                     if steered_current_turn:
                         if not promote_async_tasks("assistant", steered_tasks):
                             raise RuntimeError("New steering request batch was not present in the assistant task queue.")
-                        if not request_assistant_steering(session):
+                        if not self._steer(session, steered_message_ids[0], summon):
                             raise RuntimeError("Active assistant turn disappeared while applying steering.")
-                        if session.assistant_compaction_active:
+                        if session.pending_summon:
+                            steering_text = "Suspending generation for Deepy..."
+                        elif session.assistant_compaction_active:
                             steering_text = "Steering accepted. Waiting for context compaction to finish..."
                         elif session.assistant_action_active:
                             steering_text = "Steering accepted. Steering will apply once the current tool action is done."
@@ -999,8 +1258,10 @@ class DeepyController:
             enqueue_active = existing_output_queue is not None and (session.worker_active or session.queued_job_count > 0)
             if enqueue_active:
                 queued_epoch = session.chat_epoch
-                for request_block in request_blocks:
-                    self._queue_assistant_request(state, session, existing_output_queue, request_block, queued_epoch, queued=True, client_submission_id=submission_id, media=media, author=author)
+                for index, request_block in enumerate(request_blocks):
+                    self._queue_assistant_request(state, session, existing_output_queue, request_block, queued_epoch, queued=True,
+                                                  client_submission_id=submission_id, media=media, author=author, wait_for=wait_for,
+                                                  generation=summon if steering and not session.worker_active and index == 0 else None)
                 queued_sync = assistant_chat.build_sync_event(session, status={"visible": True, "kind": "queued", "text": "Queued behind the current assistant task."}, acknowledged_submission_ids=acknowledged_submission_ids)
         if enqueue_active:
             existing_output_queue.push("chat_output", queued_sync)
@@ -1010,16 +1271,20 @@ class DeepyController:
         com_stream.output_queue = DeepyPublicationQueue(lambda: assistant_chat.build_sync_event(session))
         output_queue = com_stream.output_queue
         with self._queue_state_lock:
-            queued = foreign_session_reset or session.worker_active or session.queued_job_count > 0
+            queued = wait_for is not None or foreign_session_reset or session.worker_active or session.queued_job_count > 0
             queued_epoch = session.chat_epoch
             session.control_queue = output_queue
             for index, request_block in enumerate(request_blocks):
-                self._queue_assistant_request(state, session, output_queue, request_block, queued_epoch, queued=queued or index > 0, client_submission_id=submission_id, media=media, author=author)
+                self._queue_assistant_request(state, session, output_queue, request_block, queued_epoch, queued=queued or index > 0, client_submission_id=submission_id, media=media, author=author,
+                                              generation=summon if index == 0 else None, wait_for=wait_for)
             accepted_status = None if queued else {"visible": True, "kind": "loading", "text": "Starting Deepy..."}
             accepted_sync = assistant_chat.build_sync_event(session, status=accepted_status, acknowledged_submission_ids=acknowledged_submission_ids)
             output_queue.push("chat_output", accepted_sync)
             if queued or len(request_blocks) > 1:
                 output_queue.push("chat_output", assistant_chat.build_status_event("Queued behind the current assistant task.", kind="queued", session=session))
+        yield from self._drain_commands(com_stream, session, debug_enabled)
+
+    def _drain_commands(self, com_stream, session, debug_enabled):
         while True:
             cmd, data = com_stream.output_queue.next()
             if cmd == "console_output":
@@ -1050,37 +1315,7 @@ class DeepyController:
                 break
 
     def enqueue_ai_while_busy(self, state, ask_request, client_submission_id: str = ""):
-        self._sync_debug_enabled()
-        session = get_or_create_assistant_session(state)
-        submission_id = str(client_submission_id or "").strip()[:128]
-        acknowledged_submission_ids = [submission_id] if submission_id else []
-        request_blocks = self._expand_assistant_requests(session, ask_request)
-        if len(request_blocks) == 0:
-            yield assistant_chat.build_sync_event(session, acknowledged_submission_ids=acknowledged_submission_ids), gr.update(), gr.update(value=""), gr.update(), gr.update()
-            return
-        if session.drop_state_requested:
-            status = {"visible": True, "kind": "queued", "text": "Resetting after the current work stops..."}
-            yield assistant_chat.build_sync_event(session, status=status, acknowledged_submission_ids=acknowledged_submission_ids), gr.update(), gr.update(value=""), gr.update(), gr.update()
-            return
-        if not self.is_available():
-            error_turn_id = assistant_chat.create_assistant_turn(session)
-            assistant_chat.set_assistant_content(session, error_turn_id, self.requirement_error_text())
-            yield assistant_chat.build_sync_event(session, acknowledged_submission_ids=acknowledged_submission_ids), gr.update(), gr.update(value=""), gr.update(), gr.update()
-            return
-        with self._queue_state_lock:
-            output_queue = session.control_queue
-            enqueue_active = output_queue is not None and (session.worker_active or session.queued_job_count > 0)
-            if enqueue_active:
-                queued_epoch = session.chat_epoch
-                for request_block in request_blocks:
-                    self._queue_assistant_request(state, session, output_queue, request_block, queued_epoch, queued=True, client_submission_id=submission_id)
-                status = {"visible": True, "kind": "queued", "text": "Queued behind the current assistant task."}
-                queued_sync = assistant_chat.build_sync_event(session, status=status, acknowledged_submission_ids=acknowledged_submission_ids)
-        if enqueue_active:
-            output_queue.push("chat_output", queued_sync)
-            yield gr.update(), gr.update(), gr.update(value=""), gr.update(), gr.update()
-            return
-        yield from self.ask_ai(state, ask_request, client_submission_id=submission_id)
+        yield from self.ask_ai(state, str(ask_request or ""), client_submission_id)
 
     def resume_restored_action(self, state, command_callback=None):
         session = get_or_create_assistant_session(state)
@@ -1175,35 +1410,97 @@ class DeepyController:
                 parked["parked_id"], parked["parked_dir"] = session.storage_session_id, str(parking_dir)
             session_store.start_new_session(session, save_current=False)
             session.gallery_workspace_id = ""
-            self.release_vram(state, True, discard_runtime_snapshot=True, preserve_reset_base=True)
+            # Keep the user's header with the parked chat. A plugin starts with its own tools and instructions.
+            prime = self.get_deepy_type() == DEEPY_TYPE_PRIME
+            if prime:
+                self._parked_user_header = PromptHeader.capture(session, engine_key(engine_config(self._server_config())))
+            self.release_vram(state, True, discard_runtime_snapshot=True, preserve_reset_base=not prime)
         return parked
 
-    def _keep_context(self, session, owner: str) -> None:
-        """A conversation set aside (a plugin job that ends, the user's chat during a job) leaves its KV cache in RAM: when it comes back it goes on from it, without a prefill."""
-        self._kept_contexts.pop(owner, None)
-        if session.runtime_snapshot is not None and session.rendered_token_ids and session.pending_action_replay is None:
-            self._kept_contexts[owner] = {"runtime_snapshot": session.runtime_snapshot, "rendered_token_ids": list(session.rendered_token_ids), "rendered_messages_len": session.rendered_messages_len,
-                                          "rendered_system_prompt_signature": session.rendered_system_prompt_signature, "rendered_context_window_tokens": session.rendered_context_window_tokens}
-
-    def _take_kept_context(self, session, owner: str | None, live: bool = False) -> None:
-        """The conversation now current, once loaded, takes its KV cache back: it reaches the GPU with its next request, and what no longer matches token for token prefills as usual.
-        The oldest others make way so that at most the configured number stays, the current one's included (live: it is about to have one)."""
+    def _discard_context(self, owner):
         kept = self._kept_contexts.pop(owner, None)
-        if kept is not None:
+        if kept and "remote" in kept:
+            kept["remote"].close()
+
+    def close_contexts(self, session):
+        with session.turn_lock:
+            self._plugin_headers.clear()
+            self._parked_user_header = None
+            for owner in list(self._kept_contexts):
+                self._discard_context(owner)
+            session.remote.close()
+
+    def drop_scheduled_context(self) -> None:
+        """The cache of an interrupted scheduled run that will not go on."""
+        for owner in [owner for owner, kept in self._kept_contexts.items() if kept.get("scheduled")]:
+            self._discard_context(owner)
+
+    def _keep_context(self, session, owner: str, scheduled: bool = False) -> None:
+        """Move live provider conversations out before the active session is cleared. Never serialize clients.
+        scheduled: an interrupted scheduled run's, one at most and outside the configured number."""
+        self._discard_context(owner)
+        if scheduled:
+            self.drop_scheduled_context()
+        if not owner or session.pending_action_replay is not None:
+            return
+        kept = {}
+        if session.runtime_snapshot is not None and session.rendered_token_ids:
+            kept.update(engine_key=engine_key(engine_config(self._server_config())), runtime_snapshot=session.runtime_snapshot,
+                        rendered_token_ids=list(session.rendered_token_ids), rendered_messages_len=session.rendered_messages_len,
+                        rendered_system_prompt_signature=session.rendered_system_prompt_signature,
+                        rendered_context_window_tokens=session.rendered_context_window_tokens,
+                        history=history_signature(session.messages, session.rendered_messages_len))
+        if session.remote.backends:
+            session.remote.park()
+            kept["remote"], session.remote = session.remote, RemoteConversations()
+        if kept:
+            if session.checkpoint_prompt is not None:
+                kept["checkpoint_prompt"] = session.checkpoint_prompt
+            kept["directory"] = session.storage_session_dir
+            if scheduled:
+                kept["scheduled"] = True
+            self._kept_contexts[owner] = kept
+
+    def _take_kept_context(self, session, owner: str | None, live: bool = False, spare: bool = False) -> None:
+        """The conversation now current, once loaded, takes its KV cache back: it reaches the GPU with its next request, and what no longer matches token for token prefills as usual.
+        The oldest others make way so that at most the configured number stays, the current one's included (live: it is about to have one).
+        spare: a scheduled run's comes on top and takes nobody's room; with none kept, it leaves none either."""
+        kept = self._kept_contexts.pop(owner, {})
+        kept.pop("scheduled", None)
+        if kept and (kept.pop("directory") != session.storage_session_dir or session.pending_action_replay is not None):
+            if "remote" in kept:
+                kept["remote"].close()
+            kept = {}
+        if "remote" in kept:
+            session.remote = kept.pop("remote")
+            # Share the saved message prefix across marks in successive remote jobs.
+            if "checkpoint_prompt" in kept and "engine_key" not in kept:
+                session.checkpoint_prompt = kept.pop("checkpoint_prompt")
+        if (kept and kept.pop("engine_key") == engine_key(engine_config(self._server_config()))
+                and kept["rendered_messages_len"] <= len(session.messages)
+                and kept.pop("history") == history_signature(session.messages, kept["rendered_messages_len"])):
             for name, value in kept.items():
                 setattr(session, name, value)
             session.pending_replay_reason = ""
-        room = normalize_deepy_kept_kv_caches(self._server_config().get(DEEPY_KEPT_KV_CACHES_KEY, DEEPY_KEPT_KV_CACHES_DEFAULT)) - (live or session.runtime_snapshot is not None)
-        while len(self._kept_contexts) > max(room, 0):
-            self._kept_contexts.pop(next(iter(self._kept_contexts)))
+        active = live or session.runtime_snapshot is not None or bool(session.remote.backends)
+        limit = normalize_deepy_kept_kv_caches(self._server_config().get(DEEPY_KEPT_KV_CACHES_KEY, DEEPY_KEPT_KV_CACHES_DEFAULT))
+        if spare and limit:
+            return
+        counted = [owner for owner, kept in self._kept_contexts.items() if not (limit and kept.get("scheduled"))]
+        for owner in counted[:max(0, len(counted) - max(limit - active, 0))]:
+            self._discard_context(owner)
 
-    def open_external_session(self, state, directory, title: str | None, new_title: str) -> dict[str, Any]:
-        """Make a session folder outside the catalog the conversation; an empty folder starts a new session."""
+    def open_external_session(self, state, directory, title: str | None, new_title: str, spare: bool = False, plugin_id: str = "") -> dict[str, Any]:
+        """Make a session folder outside the catalog the conversation; an empty folder starts a new session. spare: see _take_kept_context."""
         session = get_or_create_assistant_session(state)
         storage_id = session_store.open_external_session(directory)
         with session.turn_lock:
+            if plugin_id and self.get_deepy_type() == DEEPY_TYPE_PRIME:
+                header = self._plugin_headers.take(plugin_id)
+                if header is not None:
+                    header.offer(session, engine_key(engine_config(self._server_config())))
             if storage_id is None:
-                self._take_kept_context(session, None, live=True)
+                self._take_kept_context(session, None, live=True, spare=spare)
                 session.storage_title = title or new_title
                 session_store.ensure_session(session, "", self.get_deepy_type(), session_store.GALLERY_MEDIA_LINK, self._session_environment(session), media_import=True, directory=directory)
                 return {"event": assistant_chat.build_reset_event(session), "resumed": False, "missing_media": []}
@@ -1215,7 +1512,7 @@ class DeepyController:
                 raise
             if title:
                 session.storage_title = title
-            self._take_kept_context(session, storage_id, live=True)
+            self._take_kept_context(session, storage_id, live=True, spare=spare)
             return {"event": assistant_chat.build_replay_batch(session, loaded["replay_commands"]), "resumed": True, "missing_media": loaded["missing_media"]}
 
     def unpark_conversation(self, state, parked: dict[str, Any]) -> dict[str, Any]:
@@ -1223,10 +1520,19 @@ class DeepyController:
         session = get_or_create_assistant_session(state)
         with session.turn_lock:
             plugin_id = session.storage_session_id
-            self._keep_context(session, plugin_id)
+            with engine_scope(session.plugin_engine):
+                if parked.get("plugin_owner_id") and self.get_deepy_type() == DEEPY_TYPE_PRIME:
+                    header = PromptHeader.capture(session, engine_key(engine_config(self._server_config())))
+                    self._plugin_headers.park(parked["plugin_owner_id"], header)
+                if parked.get("keep_plugin_context", True):
+                    self._keep_context(session, plugin_id, scheduled=parked["keep_plugin_context"] == "scheduled")
+            session.plugin_engine = None
             session_store.start_new_session(session)
             session_store.close_external_session(plugin_id)
-            self.release_vram(state, True, discard_runtime_snapshot=True, preserve_reset_base=True)
+            self.release_vram(state, True, discard_runtime_snapshot=True, preserve_reset_base=self.get_deepy_type() != DEEPY_TYPE_PRIME)
+            if self._parked_user_header is not None:
+                self._parked_user_header.offer(session, engine_key(engine_config(self._server_config())))
+                self._parked_user_header = None
             storage_id = parked.get("storage_id") or parked.get("parked_id")
             if storage_id is None:
                 session.chat_session_id, session.gallery_workspace_id = parked["chat_session_id"], parked["gallery_workspace_id"]
@@ -1286,6 +1592,7 @@ class DeepyController:
         with session.turn_lock:
             if session.storage_session_id:
                 session_store.flush_session(session)
+                self._keep_context(session, session.storage_session_id)
             session_store.start_new_session(session, save_current=False)
             self.release_vram(state, True, discard_runtime_snapshot=True, preserve_reset_base=True)
             try:
@@ -1299,6 +1606,7 @@ class DeepyController:
                 workspace_host.restore_session_workspace(session.gallery_workspace_id)
             config = workspace_host.workspace_output_config(workspace_host.deepy_workspace_id()) if workspace_host is not None else self._server_config()
             media_registry.sync_context_media_paths(session, build_file_access_policy(config))
+            self._take_kept_context(session, storage_id, live=True)
             gallery = session_store.inject_session_media(session, self._deps.get_gen_info(state))
             saved_mcp = {str(item.get("name", "")) for item in list(loaded["environment"].get("mcp_servers", []) or []) if isinstance(item, dict)}
             current_mcp = set(normalize_deepy_prime_mcp_servers(self._server_config().get(DEEPY_PRIME_MCP_SERVERS_KEY, {}))) if self.get_deepy_type() == DEEPY_TYPE_PRIME else set()
@@ -1326,20 +1634,25 @@ class DeepyController:
     def import_saved_session(self, archive_path: str) -> dict[str, Any]:
         return session_store.import_session(archive_path)
 
-    def delete_saved_session(self, state, storage_id: str) -> dict[str, Any]:
+    def delete_saved_session(self, state, storage_id: str, *, manager=False) -> dict[str, Any]:
         session = get_or_create_assistant_session(state)
         storage_id = str(storage_id or "").strip()
         if session.worker_active and session.storage_session_id == storage_id:
             raise gr.Error("Stop Deepy before deleting its active session.")
+        if self.workspace_host is not None:
+            owned = self.workspace_host.workspaces.for_session(storage_id)
+            if owned is not None:
+                self.workspace_host.require_workspace_deletable(owned['id'])
         active = session.storage_session_id == storage_id
         if active:
             session_store.flush_session(session)
             self.release_vram(state, True, discard_runtime_snapshot=True)
         destination = session_store.delete_session(storage_id, active_session=session)
+        self._discard_context(storage_id)
         if active:
             session_store.start_new_session(session, save_current=False)
         if self.workspace_host is not None:
-            self.workspace_host.delete_session_workspace(storage_id)
+            self.workspace_host.delete_session_workspace(storage_id, manager=manager)
         return {"event": assistant_chat.build_reset_event(session) if active else None, "trash_path": str(destination), "active_id": session.storage_session_id}
 
     def stop_ai(self, state, queued_action=""):

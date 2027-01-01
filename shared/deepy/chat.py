@@ -210,12 +210,13 @@ def _shell_markup(deepy_type: str = "", sessions: list[dict[str, Any]] | None = 
 
 
 def render_shell_html(deepy_type: str = "", sessions: list[dict[str, Any]] | None = None, active_id: str = "", multi_session_enabled: bool = False) -> str:
+    from shared.deepy.documents import EXTENSIONS
     catalog = html.escape(json.dumps(list(sessions or []), ensure_ascii=False), quote=True)
-    return f"<div id='{CHAT_HOST_ID}' data-wangp-assistant-chat-mounted='true' data-deepy-type='{html.escape(normalize_deepy_type(deepy_type))}' data-session-catalog='{catalog}' data-active-session-id='{html.escape(active_id, quote=True)}' data-multi-session-enabled='{str(bool(multi_session_enabled)).lower()}'>{_shell_markup(deepy_type, sessions, active_id, multi_session_enabled)}</div>"
+    return f"<div id='{CHAT_HOST_ID}' data-wangp-assistant-chat-mounted='true' data-deepy-type='{html.escape(normalize_deepy_type(deepy_type))}' data-document-types='{','.join(sorted(EXTENSIONS))}' data-session-catalog='{catalog}' data-active-session-id='{html.escape(active_id, quote=True)}' data-multi-session-enabled='{str(bool(multi_session_enabled)).lower()}'>{_shell_markup(deepy_type, sessions, active_id, multi_session_enabled)}</div>"
 
 
 def render_stats_html() -> str:
-    return f"<div id='{STATS_ID}' class='chat__stats' aria-hidden='true'><span class='chat__input-helper' aria-hidden='true'>Press Enter to Queue Requests / CTRL Enter to Steer Deepy</span><span class='chat__stats-text'></span></div>"
+    return f"<div id='{STATS_ID}' class='chat__stats' aria-hidden='true'><span class='chat__input-helper' aria-hidden='true'>Enter to Queue / Ctrl+Enter to Steer Deepy</span><span class='chat__stats-text'></span></div>"
 
 
 def render_launcher_html() -> str:
@@ -229,20 +230,28 @@ def render_launcher_html() -> str:
 
 def render_settings_launcher_html() -> str:
     return (
+        "<div class='chat__settings-launchers'>"
         f"<button id='{SETTINGS_TOGGLE_ID}' class='chat__settings-toggle' type='button' "
         "aria-label='Toggle Deepy settings' aria-expanded='false'>"
         "<span class='chat__settings-toggle-text'>Settings</span>"
-        "</button>"
+        "</button></div>"
     )
 
 
 def get_css() -> str:
-    return '\n'.join((Path(__file__).with_name("web") / name).read_text(encoding="utf-8") for name in ('chat.css', 'workspaces.css', 'workspace_viewer.css', 'app_player.css'))
+    return '\n'.join((Path(__file__).with_name("web") / name).read_text(encoding="utf-8") for name in ('chat.css', 'workspaces.css', 'workspace_viewer.css', 'app_player.css', 'session_browser.css'))
+
+
+def embed_plugin_chat(page: str) -> str:
+    """Provide mountDeepyChat in a plugin page without a plugin-specific asset route."""
+    from shared.deepy.documents import EXTENSIONS
+    script = (Path(__file__).with_name("web") / "plugin_chat.js").read_text(encoding="utf-8")
+    return page.replace("<!-- DEEPY CHAT -->", f"<script>window.deepyDocumentTypes = {json.dumps(sorted(EXTENSIONS))};\n{script}</script>")
 
 
 def get_javascript() -> str:
     shared_scripts = '\n'.join((Path(__file__).parents[1] / 'gradio' / name).read_text(encoding='utf-8') for name in ('page_gpu.js', 'form_sync.js', 'generation_state.js'))
-    return shared_scripts + '\n' + "\n".join((Path(__file__).with_name("web") / name).read_text(encoding="utf-8") for name in ("transport.js", "gradio_transport.js", "chat.js", "compact_actions.js", "voice.js", "workspaces.js", "gallery_selection.js", "media_view.js", "workspace_viewer.js", "app_player.js", "hybrid_transport.js"))
+    return shared_scripts + '\n' + "\n".join((Path(__file__).with_name("web") / name).read_text(encoding="utf-8") for name in ("transport.js", "gradio_transport.js", "chat.js", "compact_actions.js", "voice.js", "workspaces.js", "gallery_selection.js", "media_view.js", "workspace_viewer.js", "app_player.js", "plugin_chat.js", "session_browser.js", "hybrid_transport.js"))
 
 
 def _touch_chat(session) -> int:
@@ -346,7 +355,16 @@ def _message_has_renderable_output(record: dict[str, Any]) -> bool:
 
 def _chat_upload_attachments(media: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
     # Uploads saved before they kept their path, or whose file is gone, have no card.
-    return [(item['media_id'], attachment) for item in media if item.get('chat_upload') and (attachment := _attachment_from_path(item.get('path', ''), item['title']))]
+    cards = []
+    for item in media:
+        if not item.get('chat_upload'):
+            continue
+        attachment = _attachment_from_path(item.get('path', ''), item['title'], upload=bool(item.get('document')))
+        if attachment:
+            if item.get('document'):
+                attachment.update(kind='upload', subtitle=f"{item['size']:,} bytes")
+            cards.append((item['media_id'], attachment))
+    return cards
 
 
 def pending_uploads(session) -> list[dict[str, str]]:
@@ -358,13 +376,15 @@ def build_pending_upload_event(session) -> str:
     return _event_payload({'type': 'pending_uploads', 'pending_uploads': pending_uploads(session)}, session, _touch_chat(session))
 
 
-def build_sync_event(session, status: dict[str, Any] | None | object = _UNSET, stats: dict[str, Any] | None = None, acknowledged_submission_ids: list[str] | tuple[str, ...] | None = None) -> str:
+def build_sync_event(session, status: dict[str, Any] | None | object = _UNSET, stats: dict[str, Any] | None = None, acknowledged_submission_ids: list[str] | tuple[str, ...] | None = None, *, snapshot=False) -> str:
     if status is _UNSET:
         status = getattr(session, "chat_status", None)
     status = _control_aware_status(session, status)
-    session.chat_status = status
+    if not snapshot:
+        session.chat_status = status
     while True:
         revision = int(session.chat_revision or 0)
+        sequence = session.chat_event_sequence if snapshot else None
         messages = [_render_message_payload(record) for record in list(session.chat_transcript) if _message_has_renderable_output(record)]
         if revision == int(session.chat_revision or 0):
             break
@@ -377,7 +397,7 @@ def build_sync_event(session, status: dict[str, Any] | None | object = _UNSET, s
         event["stats"] = stats
     if acknowledged_submission_ids is not None:
         event["acknowledged_submission_ids"] = [str(submission_id or "").strip() for submission_id in acknowledged_submission_ids if str(submission_id or "").strip()]
-    return _event_payload(event, session, revision)
+    return _event_payload(event, session, revision, sequence=sequence)
 
 
 def _queued_tail_insert_index(session) -> int:
@@ -404,7 +424,7 @@ def add_user_message(session, text: str, queued: bool = False, client_submission
         "created_at": _time_label(),
         "blocks": [],
         "attachments": [],
-        "badge": "Queued" if queued else "" if author == "You" else author,
+        "badge": "Queued" if queued else "" if author in ("You", "Event") else author,
         "queued": bool(queued),
     }
     if submission_id:
@@ -418,7 +438,10 @@ def add_user_message(session, text: str, queued: bool = False, client_submission
             if media:
                 record["runtime_media"] = media
         elif session.pending_chat_media:
-            record["runtime_media"] = [{key: value for key, value in item.items() if key not in ('chat_upload', 'path')} for item in session.pending_chat_media]
+            record["runtime_media"] = [{key: value for key, value in item.items() if key not in ('chat_upload', 'path')} for item in session.pending_chat_media if not item.get('document')]
+            documents = [{'name': item['title'], 'read': item['document']} for item in session.pending_chat_media if item.get('document')]
+            if documents:
+                record['documents'] = documents
             record["attachments"] = [attachment for _media_id, attachment in _chat_upload_attachments(session.pending_chat_media)]
             session.pending_chat_media = []
         session.chat_transcript.append(record)
@@ -426,11 +449,24 @@ def add_user_message(session, text: str, queued: bool = False, client_submission
     return record["id"], _message_upsert_event(session, record, revision)
 
 
+def set_plugin_chat_name(session, name: str) -> bool:
+    """Keep the caller's card label independent of the character(s) in the system prompt."""
+    session.plugin_chat_name = name
+    changed = False
+    for record in session.chat_transcript:
+        if record.get("role") == "assistant" and record.get("author") not in ("System", name):
+            record["author"] = name
+            changed = True
+    if changed:
+        _touch_chat(session)
+    return changed
+
+
 def create_assistant_turn(session) -> str:
     record = {
         "id": _next_message_id(session, "assistant"),
         "role": "assistant",
-        "author": str(session.assistant_name or "").strip() or "Deepy",  # a session with its own name (session_identity)
+        "author": getattr(session, "plugin_chat_name", "") or str(session.assistant_name or "").strip() or "Deepy",
         "created_at": _time_label(),
         "blocks": [],
         "attachments": [],
@@ -472,6 +508,17 @@ def build_user_model_message(session, text: str, *, toolbox=None) -> dict[str, A
         )
     runtime_context_getter = getattr(toolbox, "get_runtime_context", None)
     runtime_context = runtime_context_getter() if callable(runtime_context_getter) else ""
+    if record and record.get('documents'):
+        from shared.deepy.documents import references
+        policy = session.file_access_policy
+        root = policy.virtualize_path(policy.workspace)
+        runtime_context = '\n'.join(filter(None, (runtime_context, references(record['documents'], root))))
+    if turn and turn.get("generation_notification"):
+        runtime_context = "\n".join(filter(None, (runtime_context, turn["generation_notification"])))
+    if getattr(session, "plugin_turn_state", None):
+        state = "Plugin state: " + session.plugin_turn_state.replace("<", "\\u003c")
+        runtime_context = "\n".join(filter(None, (runtime_context, state)))
+        session.plugin_turn_state = None
     if runtime_context:
         message["model_content"] = f"<wangp_runtime_update>\nHidden WanGP runtime state.\n{runtime_context}\n</wangp_runtime_update>\n\n{message.get('model_content', message['content'])}"
     return message
@@ -679,6 +726,9 @@ def update_tool_call(session, message_id: str, tool_id: str, status: str | None 
 
 def complete_tool_call(session, message_id: str, tool_id: str, result: dict[str, Any]) -> str | None:
     status = str((result or {}).get("status", "")).strip().lower()
+    if status == "suspended" and session.pending_summon:
+        session.pending_summon.card = (message_id, tool_id)
+        return update_tool_call(session, message_id, tool_id, status="running", result=result, status_text="Suspended")
     failed = status in {"error", "failed"}
     return update_tool_call(session, message_id, tool_id, status="interrupted" if status == "interrupted" else ("error" if failed else "done"), result=result, status_text="Interrupted" if status == "interrupted" else ("Error" if failed else "Done"))
 
@@ -754,6 +804,11 @@ def _block_index(record: dict[str, Any], block_id: str) -> int:
 
 def _block_upsert_event(session, record: dict[str, Any], block: dict[str, Any], revision: int) -> str:
     block_type = str(block.get("type", "markdown"))
+    # A fast tool can finish before the plugin next reads the transcript.
+    if block_type == "tool" and block.get("status") == "running" and not block.get("request_pending"):
+        starts = getattr(session, "plugin_tool_starts", None)
+        if starts is not None:
+            starts.setdefault(block["id"], dict(block))
     return _event_payload({
         "type": "upsert_block",
         "message_id": str(record.get("id", "")),
@@ -1228,7 +1283,7 @@ def _time_label() -> str:
     return time.strftime("%H:%M")
 
 
-def _event_payload(event: dict[str, Any], session=None, revision: int | None = None) -> str:
+def _event_payload(event: dict[str, Any], session=None, revision: int | None = None, *, sequence=None) -> str:
     payload = dict(event)
     if payload.get("status"):
         payload["status"] = {**payload["status"], "text": _clean_display_filename(str(payload["status"]["text"]))}
@@ -1237,9 +1292,10 @@ def _event_payload(event: dict[str, Any], session=None, revision: int | None = N
         payload["revision"] = int(session.chat_revision if revision is None else revision)
         # Status/stats can be coalesced away and are not transcript mutations.
         if event["type"] not in {"status", "stats", "session_catalog", "session_resume_ready"}:
-            session.chat_event_sequence = int(getattr(session, "chat_event_sequence", 0) or 0) + 1
-            payload["sequence"] = session.chat_event_sequence
-            payload["sequence_start"] = session.chat_event_sequence
+            # A snapshot read by one window cannot consume an event number in the other windows.
+            if sequence is None:
+                session.chat_event_sequence = sequence = int(getattr(session, "chat_event_sequence", 0) or 0) + 1
+            payload["sequence"] = payload["sequence_start"] = sequence
         if event["type"] in {"sync", "status", "reset"}:
             turn = getattr(session, "current_turn", None)
             durations = getattr(session, "chat_turn_durations", {})
@@ -1302,6 +1358,7 @@ def _markdown_to_html(text: str) -> str:
         return ""
     rendered = markdown.markdown(_autolink_bare_urls(text), extensions=_MARKDOWN_EXTENSIONS, output_format="html5")
     rendered = re.sub(r'<a href="(https?://[^"]+)"', r'<a href="\1" target="_blank" rel="noopener noreferrer"', rendered)
+    rendered = re.sub(r'<a href="(?:\./|/)?(publications/\?id=([0-9a-f]{12}))"', r'<a href="\1" data-publication="\2" target="_blank" rel="noopener"', rendered)
     rendered = media_link_attributes(rendered)
     # Add wrap opportunities to visible prose, never HTML attributes or code.
     return re.sub(r"(<pre\b[^>]*>.*?</pre>|<code\b[^>]*>.*?</code>|<[^>]*>)|_", lambda match: match[1] or "_<wbr>", rendered, flags=re.DOTALL)
@@ -1705,19 +1762,21 @@ def _physical_attachment_path(value: Any, file_access_policy=None) -> str:
         return path
 
 
-def _attachment_from_path(path: str, label: str | None = None) -> dict[str, Any] | None:
+def _attachment_from_path(path: str, label: str | None = None, *, upload=False) -> dict[str, Any] | None:
     clean_path = str(path or "").strip()
     if len(clean_path) == 0:
         return None
     normalized_path = clean_path
     if normalized_path.startswith("/gradio_api/file="):
         normalized_path = normalized_path.split("=", 1)[1]
-    normalized_path = urllib.parse.unquote(normalized_path).replace("\\", "/")
+    if not upload:
+        normalized_path = urllib.parse.unquote(normalized_path)
+    normalized_path = normalized_path.replace("\\", "/")
     normalized_path = os.path.normpath(normalized_path).replace("\\", "/")
     path_key = normalized_path.lower()
     from shared.utils.downloads import register_file_download
     try:
-        href = register_file_download(normalized_path)["url"]
+        href = register_file_download(normalized_path, 'application/octet-stream' if upload else None)["url"]
     except FileNotFoundError:  # a path the model wrote that is not a local file here (an @alias path, a typo): no attachment, never a broken chat
         return None
     ext = os.path.splitext(normalized_path)[1].lower()
@@ -1831,6 +1890,10 @@ def _render_collapse_button(label: str) -> str:
 
 def _compose_message_payload(record: dict[str, Any], body_html: str, copy_text: str) -> dict[str, Any]:
     role = str(record.get("role", "assistant"))
+    author = str(record.get("author") or "Deepy")
+    if role == "user" and author != "Event":
+        author = "You"
+    named = " chat__avatar--named" if author not in ("You", "Deepy", "System") else ""
     badge_text = str(record.get("badge", "")).strip()
     end_badge_text = str(record.get("end_badge", "")).strip()
     badge_html = "" if len(badge_text) == 0 else f"<span class='chat__badge'>{html.escape(badge_text)}</span>"
@@ -1840,7 +1903,7 @@ def _compose_message_payload(record: dict[str, Any], body_html: str, copy_text: 
     end_badge_html = "" if len(end_badge_text) == 0 else f"<div class='chat__message-end'><span class='chat__message-end-badge'>{html.escape(end_badge_text)}</span></div>"
     card_html = (
         f"<article class='chat__message chat__message--{html.escape(role)}' data-message-id='{html.escape(str(record.get('id', '')))}'>"
-        f"<div class='chat__avatar'>{html.escape('You' if role == 'user' else str(record.get('author') or 'Deepy'))}</div>"
+        f"<div class='chat__avatar{named}'>{html.escape(author)}</div>"
         f"<div class='chat__message-card'>"
         f"<div class='chat__meta'>"
         f"<div class='chat__meta-left'>{badge_html}</div>"
@@ -2194,10 +2257,12 @@ def _render_pending_upload(media_id: str, attachment: dict[str, Any]) -> str:
     label = html.escape(attachment["label"])
     kind = html.escape(attachment["kind"])
     thumb_url = attachment["thumb_url"]
+    title = f"<span class='chat__attachment-title'>{label}</span>"
+    details = f"<span>{title}<small>{html.escape(attachment['subtitle'])}</small></span>" if kind == 'upload' else f"<span hidden>{title}</span>"
     thumb_html = f"<img class='chat__attachment-thumb' src='{html.escape(thumb_url)}' alt=''>{_attachment_icon(attachment['kind'], hidden=True)}" if thumb_url else _attachment_icon(attachment["kind"])
     return (
         f"<span class='chat__pending-upload' title='{label}'>"
-        f"<a class='chat__pending-upload-link' data-media-kind='{kind}' href='{html.escape(attachment['href'])}' target='_blank' rel='noopener'>{thumb_html}<span class='chat__attachment-title' hidden>{label}</span></a>"
+        f"<a class='chat__pending-upload-link' data-media-kind='{kind}' href='{html.escape(attachment['href'])}' target='_blank' rel='noopener'>{thumb_html}{details}</a>"
         f"<button type='button' data-unattach='{html.escape(media_id)}' aria-label='Remove {label}'>×</button>"
         "</span>"
     )

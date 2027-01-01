@@ -113,6 +113,8 @@ class WanAny2V:
         self.num_train_timesteps = config.num_train_timesteps
         self.param_dtype = config.param_dtype
         self.model_def = model_def
+        self.pool_graph_stages = base_model_type in ("ti2v_2_2", "t2v_2_2", "i2v_2_2")
+        self.compact_rope = base_model_type in ("ti2v_2_2", "t2v_2_2", "i2v_2_2")
         self.model2 = None
         self.transformer_switch = model_def.get("URLs2", None) is not None
         self.is_mocha = model_def.get("mocha_mode", False)
@@ -162,7 +164,11 @@ class WanAny2V:
                 vae_checkpoint = "Wan2.1_VAE.safetensors"                
         self.patch_size = config.patch_size 
         
-        self.vae = vae( vae_pth=fl.locate_file(vae_checkpoint), dtype= VAE_dtype, upsampler_factor = vae_upsampler_factor, device="cpu")
+        if vae is Wan2_2_VAE and model_def.get("livevae_files"):
+            from .modules.livevae import WanLiveVAE
+            self.vae = WanLiveVAE(model_def["livevae_files"], VAE_dtype)
+        else:
+            self.vae = vae( vae_pth=fl.locate_file(vae_checkpoint), dtype= VAE_dtype, upsampler_factor = vae_upsampler_factor, device="cpu")
         self.vae.upsampling_set = VAE_upsampling
         self.vae.device = self.device # need to set to cuda so that vae buffers are properly moved (although the rest will stay in the CPU)
         self.vae2 = None
@@ -593,6 +599,7 @@ class WanAny2V:
         if bernini:
             any_guidance_at_all = any_guidance_at_all or "I" in video_prompt_type and bernini_omega_i != 1 or "V" in video_prompt_type and "I" in video_prompt_type and bernini_omega_v != 1
         context_null = context = None
+        text_lengths = {}
         if input_video is not None: height, width = input_video.shape[-2:]
 
         if shotplan:
@@ -620,13 +627,21 @@ class WanAny2V:
                 prompts.append(alt_prompt.strip() or model_def["animate2_ref_prompt"])
             contexts = iter(self.text_encoder_cache.encode(encode_fn, prompts, device=self.device, parallel=True))
             context = next(contexts).to(self.dtype)
+            positive_tokens = context.size(0)
             context = torch.cat([context, context.new_zeros(text_len -context.size(0), context.size(1)) ]).unsqueeze(0)
             if NAG_scale > 1 or any_guidance_at_all:      
                 context_null = next(contexts).to(self.dtype)
+                negative_tokens = context_null.size(0)
                 context_null = torch.cat([context_null, context_null.new_zeros(text_len -context_null.size(0), context_null.size(1)) ]).unsqueeze(0)
             if animate2:
                 animate2_ref_context = next(contexts).to(self.dtype)
                 animate2_ref_context = torch.cat([animate2_ref_context, animate2_ref_context.new_zeros(text_len - animate2_ref_context.size(0), animate2_ref_context.size(1))]).unsqueeze(0)
+            # Keep the physical context and its projected padding. Only the original
+            # text rows determine the boundary, including when CFG swaps branches.
+            if NAG_scale <= 1:
+                text_lengths[context] = torch.tensor([positive_tokens], dtype=torch.int32, device=context.device)
+                if context_null is not None:
+                    text_lengths[context_null] = torch.tensor([negative_tokens], dtype=torch.int32, device=context_null.device)
             del contexts
 
         if set_progress_status is not None:
@@ -1256,7 +1271,12 @@ class WanAny2V:
             shape[extended_input_dim-2] *= 2
             freqs = get_rotary_pos_embed(shape, enable_RIFLEx= False, device=self.device) 
         else:
-            freqs = get_rotary_pos_embed( (target_shape[1]+ inner_latent_frames ,) + target_shape[2:] , enable_RIFLEx= enable_RIFLEx, device=self.device) 
+            # Only a regular Cartesian grid can be addressed directly by axis.
+            # Windowing and conditioning paths that edit token order keep explicit rows.
+            compact = (self.compact_rope and post_freqs is None and not sub_parallel_window_size
+                       and not (bernini or shotplan or standin or lynx))
+            freqs = get_rotary_pos_embed((target_shape[1] + inner_latent_frames,) + target_shape[2:],
+                                         enable_RIFLEx=enable_RIFLEx, device=self.device, compact=compact)
 
         if post_freqs is not None:
             freqs = ( torch.cat([freqs[0], post_freqs[0]]), torch.cat([freqs[1], post_freqs[1]]) )
@@ -1500,7 +1520,7 @@ class WanAny2V:
         if self.model2 is not None: update_loras_slists(self.model2, loras_slists, len(original_timesteps), phase_switch_step= phase_switch_step, phase_switch_step2= phase_switch_step2)
         callback(-1, None, True, override_num_inference_steps = updated_num_steps, denoising_extra = denoising_extra)
 
-        def clear():
+        def clear(*, completed=False):
             if sub_parallel_windows is not None:
                 if sub_parallel_cache is not None:
                     sub_parallel_cache.previous_residual = None
@@ -1512,7 +1532,10 @@ class WanAny2V:
                         sub_parallel_cache2.previous_modulated_input = None
                     self.model2.cache = sub_parallel_cache2
             clear_caches()
-            gc.collect()
+            if completed:
+                runtime.collect_if_needed()
+            else:
+                gc.collect()
             torch.cuda.empty_cache()
             return None
 
@@ -1535,7 +1558,7 @@ class WanAny2V:
             text_momentumbuffer  = MomentumBuffer(apg_momentum) 
             audio_momentumbuffer = MomentumBuffer(apg_momentum) 
         input_frames = input_frames2 = input_masks =input_masks2 = input_video = input_ref_images = input_ref_masks = pre_video_frame = None
-        gc.collect()
+        runtime.collect_if_needed()
         torch.cuda.empty_cache()
         # denoising
         trans = self.model
@@ -1685,6 +1708,8 @@ class WanAny2V:
                         "context": [context, context_null]
                     }
 
+                if text_lengths:
+                    gen_args["context_lengths"] = [text_lengths.get(c) for c in gen_args["context"]]
                 latent_model_input = None
                 # Boost only while it saves time with this model's residency (transfers not hidden behind a prediction's compute): else the
                 # predictions run one after the other, without holding all their activations at once
@@ -1810,7 +1835,7 @@ class WanAny2V:
                 callback(i, latents_preview[0], False, denoising_extra =denoising_extra )
                 latents_preview = None
 
-        clear()
+        clear(completed=True)
         if timestep_injection:
             latents[:, :, :source_latents.shape[2]] = source_latents
         if extended_overlapped_latents != None:

@@ -86,9 +86,9 @@ export const actions = {
     renderSide();
     mounted?.selection?.();
   },
-  async direct(task, message = '', shots = [], { show = false, newVersion = true } = {}) {  // show: the user just asked for it and wants to see it taken up, even with a shot open
+  async direct(task, message = '', shots = [], { show = false, newVersion = true, label = '' } = {}) {  // show: the user just asked for it and wants to see it taken up, even with a shot open; label: the panel's line for a long instruction of the page
     try {
-      const status = await api.direct(state.pid, task, message, shots, newVersion);
+      const status = await api.direct(state.pid, task, message, shots, newVersion, label);
       state.directorBaseline = structuredClone(state.doc);
       state.live = { text: '', tools: [], status: null, progress: null, running: true, task, summary: null };
       if (show || !(state.side === 'inspector' && state.selection.size)) state.side = 'director';  // a shot being looked at stays in view
@@ -108,6 +108,19 @@ export const actions = {
     try { await api.steer(state.pid, text); } catch (error) { toast(error.message, 'error', 6000); }
   },
   async stop() { try { await api.stop(state.pid); toast('Stopping the showrunner…'); } catch (error) { toast(error.message, 'error'); } },
+  // A shot in WanGP's video generator, to change it there by hand: its settings as Render now sends them, loaded in the generator's form.
+  generatorBlocked: () => host && host.location.pathname.replace(/\/$/, '') !== location.pathname.replace(/\/$/, '') ? '' : 'Open Showrunner in its tab of WanGP: the video generator is beside it.',
+  async toGenerator(shotId) {
+    try {
+      const sent = await api.toGenerator(state.pid, shotId);
+      host.postMessage({ wangpShowrunner: 'generator', path: sent.path }, location.origin);
+      toast(sent.unrecorded_lines ? `Opening it in the Video Generator without its ${sent.unrecorded_lines === 1 ? 'line' : `${sent.unrecorded_lines} lines`}: they are not recorded yet (Render now records them first).` : 'Opening it in the Video Generator…', 'ok', 7000);
+    } catch (error) { toast(error.message, 'error', 7000); }
+  },
+  async newConversation() {
+    if (!(await confirmDialog({ title: 'Start a new conversation?', text: 'The showrunner forgets what was said and starts again from the production as it is: the brief, cast, shots, takes and versions stay. Wishes you only said in the conversation are forgotten: write the lasting ones in the brief first. Your messages so far leave this panel.', ok: 'New conversation' }))) return;
+    try { await api.newConversation(state.pid); refreshDoc(); } catch (error) { toast(error.message, 'error', 7000); }
+  },
   async pause(now = false) {
     try { await api.pause(state.pid, now); toast(now ? 'Pausing the showrunner now…' : 'The showrunner pauses after its current step…'); refreshDoc(); } catch (error) { toast(error.message, 'error'); }
   },
@@ -131,6 +144,17 @@ export const actions = {
   assembleBlocked: doc => doc.shots.some(shot => shot.included && shot.takes.length) ? '' : 'Nothing to assemble yet: shoot at least one shot, the edit is made of their takes.',
   planBlocked: doc => ['text', 'script', 'song'].some(key => String(doc.brief[key] || '').trim()) ? '' : 'Write your idea in the brief first, or drop a song or a script: the showrunner plans from it.',
   async upload(files, role = 'bin', target = null) {
+    if (role === 'bin' || role === 'document') {
+      const docs = [...files].filter(file => window.deepyDocumentTypes?.some(ext => file.name.toLowerCase().endsWith(ext)));
+      if (docs.length) {
+        state.side = 'director';
+        actions.dock(true);
+        await director.attach(docs);
+        files = [...files].filter(file => !docs.includes(file));
+        if (!files.length) return [];
+      }
+      if (role === 'document') { toast('Choose text, PDF or Office documents.', 'error'); return []; }
+    }
     const list = [...files].filter(file => kindOfFile(file.name));
     if (!list.length) { toast('Drop images, videos or audio files.', 'error'); return []; }
     const results = [];
@@ -214,8 +238,12 @@ function setDoc(doc) {
   if (!doc || doc.id !== state.pid) return;
   if (state.doc && doc.revision < state.doc.revision) return;
   if (state.doc && doc.revision === state.doc.revision && JSON.stringify(doc) === JSON.stringify(state.doc)) return;  // a catch-up that found nothing new redraws nothing (no flash when the tab comes back)
-  const first = !state.doc;
+  const first = !state.doc, restarted = !first && doc.director.conversation_start !== state.doc.director.conversation_start;
   state.doc = doc;
+  if (restarted) {  // a new conversation, from this page or another: what the last task showed goes with the old one
+    state.live = { text: '', tools: [], status: null, progress: null, running: false };
+    conversation?.reset();
+  }
   document.documentElement.style.setProperty('--aspect', aspectValue(doc.brief.aspect));
   const [aspectWidth, aspectHeight] = aspectValue(doc.brief.aspect).split('/').map(Number);
   document.documentElement.style.setProperty('--aspect-num', String(aspectWidth / aspectHeight));  // for sizes computed in CSS
@@ -350,7 +378,8 @@ async function reportChanges(outcome) {
     JSON.stringify(doc.edit.subtitles) !== JSON.stringify(before.edit.subtitles) && 'set the subtitles',
     doc.deliverables.length > before.deliverables.length && 'assembled a new version',
   ].filter(Boolean);
-  state.live.summary = parts.length ? `The showrunner ${parts.join(', ')}.` : doc.revision === before.revision ? 'The showrunner changed nothing in the production.' : '';
+  const took = doc.director.started ? Date.now() / 1000 - doc.director.started : 0, timed = took >= 1 ? ` It took ${formatDuration(took)}.` : '';  // the whole task, from the request to its end
+  state.live.summary = parts.length ? `The showrunner ${parts.join(', ')}.${timed}` : doc.revision === before.revision ? `The showrunner changed nothing in the production.${timed}` : '';
   director?.live?.();
   renderTopbar();
   if ((outcome === 'done' || outcome === 'caught_up') && state.live.summary) toast(state.live.summary, 'ok', 9000);
@@ -400,15 +429,17 @@ function renderTopbar() {
     <div class="stages">${STAGES.map(([key, label], index) => `${index ? icon('chevron', 'stage-arrow') : ''}<button class="stage ${index < stageIndex ? 'done' : index === stageIndex ? 'current' : ''} ${key === openStage() ? 'open' : ''}" data-stage="${key}" title="${label}: ${STAGE_VIEWS[key][2]}"><span class="dot">${index < stageIndex ? icon('check') : index + 1}</span><span>${label}</span></button>`).join('')}</div>
     <button class="btn ghost icon" id="undo" title="Undo (Ctrl+Z)">${icon('undo')}</button>
     <button class="btn ghost icon" id="redo" title="Redo (Ctrl+Shift+Z)">${icon('redo')}</button>
-    <button class="director-pill" id="pill"></button>
+    <div class="director-status"><button class="director-pill" id="pill"></button></div>
     ${guideButton()}${themeButton()}`;
   const tab = document.querySelector('#side [data-panel="director"]');
   tab?.classList.toggle('working', !!working);
   tab?.classList.toggle('turn', !!next);
   renderNextStep();
   // the pill changes in place: a render's progress redraws it every few seconds, where the title being typed and the buttons being pressed would be lost
-  const pill = { className: `director-pill ${working || renders ? 'working' : ''} ${next ? 'turn' : ''} ${performance.now() < callingUntil ? 'call' : ''}`, title: next ? `Your turn: ${next.text}` : renders?.title || 'Showrunner',
-                 innerHTML: `<span class="avatar">${icon('director')}</span>${next ? `<span class="state">Your turn: ${esc(next.label)}</span>` : `<span>Showrunner</span><span class="state">${esc(directorLabel(doc))}</span>`}` };
+  const label = next ? `Your turn: ${next.label}` : directorLabel(doc);
+  const pill = { className: `director-pill ${working || renders ? 'working' : ''} ${next ? 'turn' : ''} ${performance.now() < callingUntil ? 'call' : ''}`,
+                 title: next ? `Your turn: ${next.text}` : renders?.title || `Showrunner: ${label}`,
+                 innerHTML: `<span class="avatar">${icon('director')}</span>${next ? '' : '<span class="director-name">Showrunner</span>'}<span class="state">${esc(label)}</span>` };
   const drawn = draw(bar, html), shown = bar.querySelector('#pill'), key = Object.values(pill).join('|');
   if (shown.dataset.shown !== key) Object.assign(shown, pill).dataset.shown = key;
   if (!drawn) return;
@@ -597,7 +628,7 @@ function renderSide() {
   side.querySelector('#side-deepy').classList.toggle('hidden', state.side !== 'deepy');
   inspector.update(state.doc);
   director.update(state.doc);
-  conversation.visible(state.sideOpen && state.side === 'deepy');
+  conversation?.visible(state.sideOpen && state.side === 'deepy');
   renderRail();
 }
 function loadDeepyTab() {

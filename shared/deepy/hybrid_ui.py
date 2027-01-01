@@ -149,8 +149,8 @@ def bind_gallery_sync(service, state, render_gallery, outputs, *, gallery, strip
 def bind_settings_sync(service, state, ui, dropdown_updates, catalog_event, preference_view):
     trigger = gr.Button(visible=False, elem_id='deepy_hybrid_settings_sync')
     revision = gr.State(-1)
-    props = [ui.compact_actions, ui.auto_cancel_queue_tasks, ui.separate_requests_with_empty_line, ui.use_template_properties, ui.model_speed, ui.model_size, ui.override_height, ui.override_width, ui.override_num_frames, ui.override_audio_duration, ui.override_seed]
-    keys = ['compact_actions', 'auto_cancel_queue_tasks', 'separate_requests_with_empty_line', 'use_template_properties', 'model_speed', 'model_size', 'height', 'width', 'num_frames', 'audio_duration', 'seed']
+    props = [ui.compact_actions, ui.auto_cancel_queue_tasks, ui.separate_requests_with_empty_line, ui.use_template_properties, ui.model_speed, ui.model_size, ui.model_downloads, ui.override_height, ui.override_width, ui.override_num_frames, ui.override_audio_duration, ui.override_seed]
+    keys = ['compact_actions', 'auto_cancel_queue_tasks', 'separate_requests_with_empty_line', 'use_template_properties', 'model_speed', 'model_size', 'model_downloads', 'height', 'width', 'num_frames', 'audio_duration', 'seed']
     tools = [control.dropdown for control in ui.template_controls]
     tool_keys = [ui_settings.TEMPLATE_TOOL_UI_KEY[control.tool_name] for control in ui.template_controls]
     preference_keys = ['multi_session', 'gallery_media_mode']
@@ -175,7 +175,7 @@ def bind_settings_sync(service, state, ui, dropdown_updates, catalog_event, pref
         current = service.settings_revision
         if seen == current:
             return *((gr.update(),) * len(outputs)), current
-        _, sessions = catalog_event(service._session.storage_session_id, service._deps.controller.multi_session_enabled())
+        _, sessions = catalog_event(service._session.storage_session_id, service._deps.controller.multi_session_enabled(), service._session)
         service.forms.refresh('deepy-gradio')
         return sessions, gr.update(value='New' if service._deps.controller.multi_session_enabled() else 'Reset'), current
 
@@ -209,10 +209,9 @@ def bind_handlers(service, handlers):
 
         def changed(*args, _handler=original, _name=name, **kwargs):
             with service._mutation_lock:
-                if _name == 'delete_saved_session':
-                    # An inactive session may own the gallery currently used by
-                    # a Gradio generation. Deletion can now remove that workspace.
-                    service.require_idle()
+                if _name in ('delete_saved_session', 'rename_saved_session'):
+                    identity = args[1] if len(args) > 1 else kwargs['storage_id']
+                    service.require_session_action('rename' if _name == 'rename_saved_session' else 'delete', identity)
                 result = _handler(*args, **kwargs)
             if isinstance(result, dict) and result.get('event'):
                 service.publish('chat', result['event'])

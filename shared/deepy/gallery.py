@@ -21,6 +21,7 @@ class Gallery:
         self._state = state
         self._session = get_or_create_assistant_session(state)
         self._record_views = {}
+        self._imports_since_count = None
 
     def _gen(self) -> dict[str, Any]:
         return self._deps.get_gen_info(self._state)
@@ -66,7 +67,7 @@ class Gallery:
         source = "deepy" if client_id.startswith("ai_") else "wangp"
         return media_registry.register_media(self._session, path, settings=settings, source=source, client_id=client_id)
 
-    def add_path(self, raw_path: str, preferred_type: str = "any") -> dict[str, Any]:
+    def add_path(self, raw_path: str, preferred_type: str = "any", *, reference_title: str = "", register: bool = True) -> dict[str, Any]:
         path = os.path.abspath(os.path.normpath(str(raw_path or "").strip().strip('"')))
         if not os.path.isfile(path):
             raise FileNotFoundError(path)
@@ -82,27 +83,59 @@ class Gallery:
         normalized_path = os.path.normcase(path)
         # Like the WebUI import, media already in the gallery move to its end with their settings.
         existing = next((index for index, existing_path in enumerate(file_list) if os.path.normcase(str(existing_path or "")) == normalized_path), None)
-        if existing is not None:
-            file_list.pop(existing)
-            configs = file_settings_list.pop(existing)
-        file_list.append(path)
-        file_settings_list.append(configs if isinstance(configs, dict) else None)
-        self._select_index(len(file_list) - 1, source_id)
-        record = self._register(path, configs)
-        return {"record": record, "added": existing is None}
+        added = existing is None
+        if self._imports_since_count is not None and (added or not reference_title):
+            self._imports_since_count.append((source_id, path, existing))
+        if reference_title:
+            # A plugin's named reference can change in place. Keep the user's
+            # selection, order and generation metadata when refreshing its title.
+            if existing is None:
+                # A host refresh follows the last item when this flag is set.
+                self._gen()[gallery_source(source_id).last_selected_key] = False
+                file_list.append(path)
+                file_settings_list.append(None)
+                existing = len(file_list) - 1
+            else:
+                configs = file_settings_list[existing]
+            configs = {**(configs if isinstance(configs, dict) else {}), "gallery_title": reference_title}
+            file_settings_list[existing] = configs
+        else:
+            if existing is not None:
+                file_list.pop(existing)
+                configs = file_settings_list.pop(existing)
+            file_list.append(path)
+            file_settings_list.append(configs if isinstance(configs, dict) else None)
+            self._select_index(len(file_list) - 1, source_id)
+        record = self._register(path, configs) if register else None
+        return {"record": record, "added": added}
 
     def counts(self) -> dict[str, int]:
+        """Start tracking gallery additions for the generation about to run."""
+        self._imports_since_count = []
         gen = self._gen()
         return {source.id: len(gen[source.files_key]) for source in GALLERY_SOURCES}
 
     def sync_latest_generated(self, before_counts: dict[str, int]) -> None:
         gen = self._gen()
+        imports, self._imports_since_count = self._imports_since_count or (), None
         for source in GALLERY_SOURCES:
             file_list, file_settings_list = gen[source.files_key], gen[source.settings_key]
-            if len(file_list) > before_counts[source.id]:
-                if gen[source.last_selected_key]:
-                    self._select_index(len(file_list) - 1, source.id)
-                self._register(str(file_list[-1] or ""), file_settings_list[-1] if file_settings_list else None)
+            first = before_counts[source.id]
+            imported = set()
+            for source_id, path, previous in imports:
+                if source_id != source.id:
+                    continue
+                imported.add(path)
+                # Re-importing a pre-existing item moves it to the end, shifting outputs left.
+                if previous is not None and previous < first:
+                    first -= 1
+            for index in range(len(file_list) - 1, first - 1, -1):
+                if file_list[index] in imported:
+                    continue
+                if gen[source.last_selected_key] and index == len(file_list) - 1:
+                    self._select_index(index, source.id)
+                self._register(str(file_list[index] or ""), file_settings_list[index] if index < len(file_settings_list) else None)
+                break
 
     def sync_refresh_path(self, payload: Any) -> None:
         if not isinstance(payload, dict):
@@ -310,5 +343,6 @@ class Gallery:
         gen["current_gallery_source"] = VIDEO.id
         gen["selected_video_time"] = None
         self._session.media_registry.clear()
+        self._session.mask_selections = {}
         with self._session.turn_lock:
             self._session.pending_chat_media.clear()

@@ -14,11 +14,14 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
+from shared.utils.file_moves import write_synced
+
 from . import production as model
 
 DOCUMENT = "production.json"
 HISTORY_LIMIT = 200  # revisions kept for undo
-FOLDERS = ("media", "cache", "exports", "history", "session", "versions")
+SESSION = "session"  # the showrunner's conversation with Deepy, and Deepy's own working files
+FOLDERS = ("media", "cache", "exports", "history", SESSION, "versions", "documents")
 
 
 def _slug(text: str) -> str:
@@ -36,7 +39,7 @@ def _read_document(data: bytes) -> dict:
 
 def _write_json(path: Path, payload: Any) -> None:
     temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(payload, indent=1, ensure_ascii=False), encoding="utf-8")
+    write_synced(temporary, json.dumps(payload, indent=1, ensure_ascii=False).encode("utf-8"))  # on disk before it replaces the previous version
     for attempt in range(40):  # Windows refuses to replace a file another process has open, for as long as it reads it: an antivirus, a search index, a backup
         try:
             os.replace(temporary, path)
@@ -79,6 +82,27 @@ def rename_templates(folder: str | os.PathLike, renames: dict[str, str]) -> int:
 def _media_settings(settings: dict[str, Any], convert: Callable[[str], str]) -> dict[str, Any]:
     one = lambda value: [one(item) for item in value] if isinstance(value, list) else convert(value) if isinstance(value, str) and value else value
     return {key: one(value) if key in model.MEDIA_SETTINGS else value for key, value in settings.items()}
+
+
+def document_strings(value: Any):
+    """Every string of a document, at any depth."""
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from document_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from document_strings(item)
+    elif isinstance(value, str):
+        yield value
+
+
+def _replace_strings(value: Any, replacements: dict[str, str]) -> Any:
+    """The document with the strings that equal a key of replacements replaced by its value."""
+    if isinstance(value, dict):
+        return {key: _replace_strings(item, replacements) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_replace_strings(item, replacements) for item in value]
+    return replacements.get(value, value) if isinstance(value, str) else value
 
 
 class Production:
@@ -183,13 +207,35 @@ class Production:
             return str(path)
 
     def adopt(self, path: str | os.PathLike) -> str:
-        """The document path of a file the production uses: a file outside its folder (an agent's documents, another workspace) is copied into
-        media/imports first, so that a duplicated, moved or archived production keeps everything it uses."""
+        """The document path of a file the production uses: a file outside its folder (an agent's documents, another workspace) or in the
+        showrunner's session (its own working files, which a new conversation takes away) is copied into media/imports first, so that a
+        duplicated, moved or archived production keeps everything it uses."""
         relative = self.rel(path)
-        if not Path(relative).is_absolute():
+        if not Path(relative).is_absolute() and not relative.startswith(f"{SESSION}/"):
             return relative
         from .media import import_file
         return self.rel(import_file(path, self.folder / "media" / "imports"))
+
+    def keep_session_files(self) -> dict[str, str]:
+        """Before the showrunner's session goes (a new conversation takes it away, a duplicate or an export leaves it behind): the files of the session
+        that the production uses, in its document, its versions' saved states or its undo history, are copied into media/imports, and those places
+        name the copies. Returns {session path: copy} (productions made before adopt copied the session's files kept such links)."""
+        from .media import import_file
+        with self.lock:
+            saved = [(path, data) for name in ("versions", "history") for path in sorted((self.folder / name).glob("*.json")) if b'"session/' in (data := path.read_bytes())]
+            states = [(path, _read_document(data)) for path, data in saved]
+            used = sorted({value for state in [self.doc, *(state for _, state in states)] for value in document_strings(state) if value.startswith(f"{SESSION}/") and (self.folder / value).is_file()})
+            if not used:
+                return {}
+            copies = {path: self.rel(import_file(self.folder / path, self.folder / "media" / "imports")) for path in used}
+            for path, state in states:
+                _write_json(path, _replace_strings(state, copies))
+            self.doc = _replace_strings(self.doc, copies)
+            self.doc["revision"] += 1
+            self.save()
+            revision = self.doc["revision"]
+        self.store.publish({"type": "doc", "production": self.id, "revision": revision, "by": "system", "ops": ["keep_session_files"]})
+        return copies
 
     def resolve(self, path: str | None) -> Path | None:
         if not path:
@@ -283,11 +329,13 @@ class ProductionStore:
     def duplicate(self, production_id: str, title: str | None = None, doc: dict[str, Any] | None = None) -> Production:
         """A copy of the production (doc: from that state of it, such as one of its versions), with its media; the showrunner starts afresh."""
         source = self.get(production_id)
+        copies = source.keep_session_files()  # the copy leaves the showrunner's session behind
         with source.lock:
-            doc = copy.deepcopy(doc) if doc is not None else source.snapshot()
+            doc = _replace_strings(doc, copies) if doc is not None else source.snapshot()
         copy_ = self.create(title or f"{doc['title']} (copy)", doc["brief"]["kind"])
-        for name in ("media", "cache"):  # cache: the posters and filmstrips of the takes
-            shutil.copytree(source.folder / name, copy_.folder / name, dirs_exist_ok=True)
+        for name in ("media", "cache", "documents"):  # cache: the posters and filmstrips of the takes
+            if (source.folder / name).is_dir():
+                shutil.copytree(source.folder / name, copy_.folder / name, dirs_exist_ok=True)
         for item in doc["deliverables"]:  # the saved states of its versions (older ones from the undo history); the revision goes on from the copied one
             saved = source.folder / (item.get("snapshot") or f"history/{int(item.get('revision') or -1):06d}.json")
             if saved.is_file():
@@ -304,6 +352,7 @@ class ProductionStore:
         """The production as one .zip, to keep or to open in another WanGP (import_zip): its document, media, versions with their saved states,
         exports and posters. As in a duplicate, the showrunner's conversation and the undo history stay behind."""
         source = self.get(production_id)
+        source.keep_session_files()  # the .zip leaves the showrunner's session behind
         doc = source.snapshot()
         with zipfile.ZipFile(target, "w", allowZip64=True) as archive:
             for item in doc["deliverables"]:  # versions older than saved states travel with their state from the undo history
@@ -312,7 +361,7 @@ class ProductionStore:
                     item["snapshot"] = f"versions/{saved.name}"
                     archive.write(saved, item["snapshot"], zipfile.ZIP_DEFLATED)
             archive.writestr(DOCUMENT, json.dumps({**doc, "director": {"state": "idle"}}, indent=1, ensure_ascii=False), zipfile.ZIP_DEFLATED)
-            for name in ("media", "cache", "versions", "exports"):
+            for name in ("media", "cache", "versions", "exports", "documents"):
                 for path in sorted((source.folder / name).rglob("*")):
                     if path.is_file():  # media are compressed already: stored as they are
                         archive.write(path, path.relative_to(source.folder).as_posix(), zipfile.ZIP_DEFLATED if path.suffix.lower() in (".json", ".srt", ".vtt", ".txt", ".svg") else zipfile.ZIP_STORED)
@@ -332,7 +381,7 @@ class ProductionStore:
             try:
                 for entry in archive.infolist():
                     top, target = entry.filename.split("/", 1)[0], (folder / entry.filename).resolve()
-                    if entry.is_dir() or top not in ("media", "cache", "versions", "exports") or not target.is_relative_to(folder / top):
+                    if entry.is_dir() or top not in ("media", "cache", "versions", "exports", "documents") or not target.is_relative_to(folder / top):
                         continue
                     target.parent.mkdir(parents=True, exist_ok=True)
                     with archive.open(entry) as source, open(target, "wb") as out:

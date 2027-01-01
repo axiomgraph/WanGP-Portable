@@ -855,9 +855,9 @@ WAC.setBusyInputHelper = function (visible) {
   if (!helper) {
     helper = document.createElement('span');
     helper.className = 'chat__input-helper';
-    helper.textContent = 'Press Enter to Queue Requests / CTRL Enter to Steer Deepy';
     stats.prepend(helper);
   }
+  helper.textContent = 'Enter to Queue / Ctrl+Enter to Steer (Pauses Generation)';
   helper.classList.toggle('is-visible', !!visible);
   helper.setAttribute('aria-hidden', visible ? 'false' : 'true');
   stats.classList.toggle('has-input-helper', !!visible);
@@ -1161,6 +1161,7 @@ WAC.syncDockLayout = function () {
   const dock = WAC.dock();
   if (!dock) return;
   if (window.innerWidth <= 900) {
+    dock.classList.add('is-narrow');
     dock.style.removeProperty('--dock-panel-width');
     dock.style.removeProperty('--dock-settings-panel-width');
     return;
@@ -1186,17 +1187,20 @@ WAC.syncDockLayout = function () {
   const settingsPanelOffset = parseFloat(dockStyle.getPropertyValue('--dock-settings-panel-offset')) || 44;
   const maxSettingsWidth = Math.max(320, window.innerWidth - panelLeft - panelWidth - settingsPanelOffset - 12);
   const settingsWidth = Math.min(maxSettingsWidth, Math.max(320, Math.min(panelWidth + 112, 660)));
+  dock.classList.toggle('is-narrow', panelWidth <= 440);
   dock.style.setProperty('--dock-panel-width', `${panelWidth}px`);
   dock.style.setProperty('--dock-settings-panel-width', `${settingsWidth}px`);
 };
 
 WAC.setDockOpen = function (open, focusInput = true) {
+  const opening = open && !WAC.dockOpen;
   const firstOpen = open && !WAC.hasOpenedDock;
   if (open) WAC.hasOpenedDock = true;
   WAC.dockOpen = !!open;
   WAC.syncDockState();
   WAC.syncDockLayout();
   if (WAC.dockOpen) {
+    if (opening) WAC.onChatOpen?.();
     WAC.syncComposerLayout();
     if (firstOpen && WAC.state.order.length > 0) WAC.scrollToBottomAfterLayout();
     window.setTimeout(() => {
@@ -1273,6 +1277,39 @@ WAC.ensureShell = function () {
   return true;
 };
 
+// What will wake Deepy: a badge, and its list when it is pointed at, focused or tapped.
+WAC.showPending = function (rows) {
+  if (rows) WAC.pendingEvents = rows;
+  const events = WAC.pendingEvents || [];
+  const label = document.querySelector('#assistant_chat_html .chat__plugin-session'), parent = label || WAC.shell();
+  let badge = document.querySelector('#assistant_chat_html .chat__pending');
+  if (!parent || !events.length && !badge) return;
+  const reading = WAC.captureAutoscrollState();
+  if (!events.length) {
+    badge.remove();
+    WAC.applyAutoscrollState(reading);
+    return;
+  }
+  if (!badge) {
+    badge = document.createElement('div');
+    badge.className = 'chat__pending';
+    badge.innerHTML = '<button type="button"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span></span></button><div class="chat__pending-list"><strong>Pending Events</strong><ol></ol></div>';
+    badge.querySelector('button').onclick = () => badge.classList.toggle('is-open');
+    badge.addEventListener('focusout', () => badge.classList.remove('is-open'));
+  }
+  if (badge.parentNode !== parent) label ? label.append(badge) : parent.prepend(badge);
+  badge.querySelector('span').textContent = `${events.length} Pending`;
+  badge.querySelector('ol').replaceChildren(...events.map(event => {
+    const line = document.createElement('li'), title = document.createElement('b'), detail = document.createElement('small');
+    title.textContent = event.title;
+    const due = event.due_at ? new Date(event.due_at * 1000).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+    detail.textContent = [due, event.waits].filter(Boolean).join(' - ');
+    line.append(title, detail);
+    return line;
+  }));
+  WAC.applyAutoscrollState(reading);
+};
+
 WAC.isNearBottom = function () {
   const scroll = WAC.scroll();
   if (!scroll) return true;
@@ -1339,6 +1376,21 @@ WAC.markSyncRequired = function (event) {
     WAC.syncRecoveryPending = true;
     if (!WAC.requestCanonicalSync()) WAC.syncRecoveryPending = false;
   }
+};
+
+WAC.recoverChat = function (request, apply, reportError) {
+  // A slow repair of the previous conversation must not undo a plugin takeover or return.
+  const session = WAC.chatSessionId;
+  request.then(state => {
+    if (session !== WAC.chatSessionId) return;
+    WAC.syncRecoveryPending = false;
+    apply(state.chat, state);
+  }).catch(error => {
+    if (session !== WAC.chatSessionId) return;
+    WAC.syncRecoveryPending = false;
+    reportError(error);
+  });
+  return true;
 };
 
 WAC.syncAcknowledgesFollowedSubmission = function (messages, acknowledgedSubmissionIds) {
@@ -2222,6 +2274,7 @@ WAC.uploadMediaFiles = async function (files, request, notice, updateGallery, fr
     const form = new FormData(); form.append('file', file);
     if (fromChat) form.append('from_chat', 'true');
     const result = await request('media', form);
+    if (result.document) continue;
     updateGallery?.(result.gallery);
     lastId = result.id;
   }
@@ -2286,11 +2339,14 @@ WAC.mountChatUpload = function (request, notice, updateGallery) {
   if (!controls || document.getElementById('assistant_chat_upload_button')) return;
   const button = document.createElement('button');
   button.id = 'assistant_chat_upload_button'; button.type = 'button';
-  button.title = 'Upload images, videos or audio'; button.setAttribute('aria-label', button.title);
+  const documents = WAC.host().dataset.deepyType === 'prime' && WAC.host().dataset.documentTypes;
+  button.title = documents ? 'Upload media, text, PDF or Office documents' : 'Upload images, videos or audio';
+  button.setAttribute('aria-label', button.title);
   button.innerHTML = '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
   const input = document.createElement('input');
   // Audio by extension: iOS Safari filters audio/* as video and greys out audio files.
   input.type = 'file'; input.accept = 'image/*,video/*,.wav,.mp3,.aac,.flac,.m4a,.ogg,.opus,.wma'; input.multiple = true; input.hidden = true;
+  if (documents) input.accept += ',' + documents;
   const status = document.createElement('span');
   status.id = 'assistant_chat_upload_status'; status.setAttribute('role', 'status'); status.hidden = true;
   const uploadNotice = text => { status.textContent = text; status.hidden = !text; };
@@ -2311,8 +2367,9 @@ WAC.mountChatUpload = function (request, notice, updateGallery) {
     const uploading = (async () => {
       const list = await files;
       if (!list.length) return;
-      const id = await WAC.uploadMediaFiles(list, request, uploadNotice, updateGallery, true);
-      await request('media/' + encodeURIComponent(id) + '/select', {});
+      // The import selects its item in Deepy's gallery. A separate selection
+      // would try to switch the main workspace during a render.
+      await WAC.uploadMediaFiles(list, request, uploadNotice, updateGallery, true);
     })();
     WAC.pendingChatUpload = uploading;
     try {
@@ -2371,6 +2428,7 @@ WAC.setStatus = function (status, restoreAnchor) {
   clearTimeout(WAC.pendingToolStatus?.timer);
   WAC.pendingToolStatus = null;
   WAC.renderStatus(status, restoreAnchor);
+  WAC.sessionBrowser?.availability();
 };
 
 WAC.syncStatusLayout = function (scrollState = WAC.captureAutoscrollState()) {
@@ -2605,8 +2663,10 @@ WAC.syncScrollBridge = function () {
     WAC.syncJumpToBottom();
     return;
   }
+  const remounted = !!WAC.scrollNode;
   if (WAC.scrollNode) WAC.scrollNode.removeEventListener('scroll', WAC.handleScroll, { passive: true });
   WAC.scrollNode = scroll;
+  if (remounted && WAC.dockOpen) WAC.onChatOpen?.();
   WAC.lastScrollState = WAC.captureAutoscrollState();
   WAC.scrollNode.addEventListener('scroll', WAC.handleScroll, { passive: true });
   // Media/layout changes can reach the bottom without changing scrollTop or firing scroll.
@@ -2654,7 +2714,14 @@ WAC.installObserver = function () {
   WAC.observer.observe(target, { childList: true, subtree: true });
   // Geometry and theme have explicit, narrow sources instead of observing
   // every class/style mutation on the page (including our own layout writes).
-  WAC.dockResizeObserver = new ResizeObserver(() => WAC.syncDockLayout());
+  let dockHidden = false;
+  WAC.dockResizeObserver = new ResizeObserver(() => {
+    WAC.syncDockLayout();
+    // Returning from another Gradio tab can reveal an already-open panel.
+    const hidden = !WAC.dock()?.getClientRects().length;
+    if (dockHidden && !hidden && WAC.dockOpen) WAC.onChatOpen?.();
+    dockHidden = hidden;
+  });
   WAC.themeObserver = new MutationObserver(() => WAC.syncThemeState());
   WAC.observeDockEnvironment = function () {
     const dock = WAC.dock();
@@ -2800,6 +2867,12 @@ WAC.installDockBridge = function () {
       WAC.finishQueuedRequestEdit();
       return;
     }
+    const sessionButton = resetButton || event.target?.closest?.('#assistant_chat_session_resume_button, [data-wac-session-resume]');
+    if (sessionButton && WAC.multiSessionEnabled && WAC.confirmSessionButton?.(sessionButton)) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     const askButton = event.target && event.target.closest ? event.target.closest('#assistant_chat_ask_button') : null;
     if (!askButton) return;
     if (WAC.finishVoiceBeforeSubmit?.()) { event.preventDefault(); event.stopPropagation(); return; }
@@ -2838,15 +2911,16 @@ WAC.installDockBridge = function () {
     }
   }, true);
   document.addEventListener('keydown', (event) => {
-    // Escape in a full-screen viewer only leaves full screen.
-    if (event.target.closest?.('dialog[open]') || document.fullscreenElement) return;
-    if (event.key === 'Escape' && WAC.queuedEditMessageId) {
+    if (event.key !== 'Escape') return;
+    // A viewer can replace its focused controls when stepping through media.
+    // Escape still belongs to the top dialog even when the target is the body.
+    if (document.fullscreenElement || document.querySelector('dialog:modal') || event.target.closest?.('dialog[open]')) return;
+    if (WAC.queuedEditMessageId) {
       event.preventDefault();
       event.stopPropagation();
       WAC.finishQueuedRequestEdit();
       return;
     }
-    if (event.key !== 'Escape') return;
     if (WAC.settingsOpen) {
       WAC.setSettingsOpen(false);
       return;

@@ -54,11 +54,12 @@ ACTION_SYNONYMS = {"status": ("get_job", "wait_jobs"), "job_status": ("get_job",
                    "execute": ("run",), "exec": ("run",), "run_code": ("run",), "run_python": ("run",), "python": ("run",), "code": ("run",), "reset": ("restart",), "reboot": ("restart",), "list_sandbox": ("files",)}  # unknown action names agents try
 PER_FILE_MIX_OPTIONS = ("gains_db", "trim_start_s", "trim_duration_s", "offsets_s", "fade_in_s", "fade_out_s")  # remux_media lists aligned with audio_ids
 NAMED_OUTPUT_ACTIONS = {"create_color_frame", "create_mask", "image_channels", "extract_audio", "extract_image", "extract_video", "merge_videos", "mute_video",
-                        "remove_vocals", "render_3d_views", "resize_crop", "side_by_side", "remux_media"}
+                        "remove_vocals", "render_3d_views", "scene_objects", "resize_crop", "side_by_side", "remux_media"}
 OUTPUT_NAME_PARAMETER = {"type": "string", "pattern": "^[^\\\\/:*?\"<>|]{1,80}$", "description": "Optional output file name without extension or folder; WanGP numbers it when the name exists."}
 MEDIA_DISCOVERY_DESCRIPTIONS = {
     "create_color_frame": "Create a solid-color Gallery image, optionally with boxes (box masks).",
-    "create_mask": "Mask named objects in an image or video (Magic Mask) for image_mask/video_mask.",
+    "create_mask": "Create or edit image/video masks by keyword or coordinates. Add, exclude, refine or remove individual objects. For SAM 3D use instances=true on an image.",
+    "scene_objects": "List, extract, remove or transform SAM 3D objects and recover source masks. Use output_path under @documents for intermediate edits.",
     "image_channels": "Convert RGB/RGBA images, extract color channels, or combine grayscale channel images.",
     "extract_audio": "Extract audio: media_id, optionally start_s with end_s or duration_s.",
     "extract_video": "Extract a video segment: media_id with start_s, end_s or duration_s, or frame numbers.",
@@ -71,7 +72,7 @@ MEDIA_DISCOVERY_DESCRIPTIONS = {
     "plan_video_windows": "Split a video into render windows ending on cuts, for swap_video or edit_video: media_id, optional cuts, max_frames, min_frames, max_cuts.",
     "check_video_edit": "Measure an edited take against its source: cuts moved, dropped or added, black bands at its edges: media_id, source_id, optional source_start, own_start, own_end, cuts.",
     "merge_videos": "Join up to 32 videos end to end (media_ids), with optional transitions between them.",
-    "render_3d_views": "Render views of a 3D asset at one shared scale (named views or angles, animation frame, zoom, focus) as Gallery images, or a 360-degree turntable video with turntable_s.",
+    "render_3d_views": "Render views of a 3D asset at one shared scale (named views or angles, animation frame, zoom, focus), or a 360-degree turntable video with turntable_s. Use gallery=false for private checks.",
     "render_3d_screenplay": "Stage a 3D screenplay (sets, cast, shots with blocking and camera) as mock-up clips with the settings that film each part: screenplay, optional parts, template.",
     "draw_svg": "Draw a Gallery image or animated clip from SVG markup (shapes, text, gradients, filters; Gallery images or authorized files embedded), or exact on-screen text and graphics burned over a video (video_id; never subtitles).",
     "remux_media": "Copy video, combine audio, and add selectable subtitle tracks.",
@@ -355,20 +356,42 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         return settings
 
     def collection(query, records, args, key="items", metadata=None):
+        if query[0] in ("models", "templates", "deepy_templates") and hasattr(session, "_deepy_download_settings"):
+            from shared.deepy.model_downloads import for_session
+            access = for_session(session)
+            if access is not None:  # an old page must not reintroduce models after a policy change
+                query = [*query, access.mode, sorted(access.selected), access.key]
         return pages.page(query, records, key=key, limit=args.get("limit", PAGE_SIZE), cursor=args.get("cursor"), metadata=metadata, summary_only=args.get("summary_only", False))
+
+    def installation_status(records, installed=None):
+        """Annotate only matching candidates. Keep the installation filter inside the permitted catalog."""
+        if not records:
+            return records
+        from shared.deepy.model_downloads import for_session
+        access = for_session(session, include_all=True)
+        if access is not None:
+            records = [dict(record, installed=access.installed(record["model_type"])) for record in records]
+        if installed is not None:
+            records = [record for record in records if record.get("installed") is installed]
+        return records
 
     def known_model(model_type):
         if session.get_model_metadata(model_type) is None:
             raise ValueError(f"Unknown model_type: {model_type}")
+        from shared.deepy.model_downloads import for_session
+        access = for_session(session)
+        if access is not None:
+            access.require(model_type)
 
     model_filters = {name: {"type": "string"} for name in ("family", "base_model_type", "finetune", "model_type", "main_output", "inputs", "name")}
+    model_filters["installed"] = {"type": "boolean", "description": "True for models installed at the current precision, false for models needing a download. Omit for all permitted models."}
     model_filters["inputs"]["description"] = ("Accepted media kind (image, video, audio, 3d: an input mesh to texture, refine or animate, given as custom_guide; world). For broad image-conditioned video "
                                               "discovery combine inputs='image' with main_output='video'; wangp_model capabilities gives media_inputs: the supported image roles, and custom_file with the model_mode that takes the mesh.")
     model_filters["resolution"] = {"type": "string", "pattern": "^[1-9][0-9]*x[1-9][0-9]*$", "description": "Exact target canvas WIDTHxHEIGHT, e.g. 2048x2048. Require a recommended pixel budget in an available phase mode and respect max_width/max_height hard limits; unknown budgets are counted separately. Results include any phase setting to apply and block-aligned dimensions. This quality recommendation does not guarantee final dimensions after input fitting/upscaling. Use the same resolution string for generation; preset membership is unnecessary."}
     model_filters["capabilities"] = {"type": "array", "items": {"type": "string"}, "description": "Require every named capability. image_to_video means opening-frame support; reference_images means image reference conditioning; reference_videos means video reference conditioning, distinct from continuation or spatial control. Other examples: audio_output, video_continuation. Never relaxed by speciality matching."}
     filter_schema = {"type": "object", "properties": model_filters, "additionalProperties": False}
-    search_def = paginated(action_def("Find models by name, strict capabilities or specialities, ranked by speed/size preferences. query is a literal case-insensitive substring of name, ID, family or description; filters stay strict. specialities matches all named strengths or aliases, ignoring plural forms; only when no exact matches exist, returns partial matches with missing, word-match or substring evidence. Results sort by speciality relevance, then models dedicated to the filtered main_output, then matching speed/size preferences (both, one, neither). Without query or specialities, results are compact rows; read details with wangp_model. Prime inherits its live preferences; standalone MCP is neutral. Override preferences for this request only, using 'any' for no preference. accelerated='native' uses defaults; 'profiles' offers accelerator profiles; 'none' has none. size='lighter'/'large' is relative, not GB or a quality score. templates names the ready-made recipes built on a model as 'task/template', the form a generation's template setting takes (readable with the templates tool).", {"query": {"type": "string", "default": ""}, "filters": filter_schema, "specialities": {"type": "array", "items": {"type": "string", "minLength": 1}}, "preferences": {"type": "object", "properties": {"speed": {"type": "string", "enum": ["fast", "standard", "any"]}, "size": {"type": "string", "enum": ["smaller", "larger", "any"]}}, "additionalProperties": False}}))
-    lookup_def = paginated(action_def("Light lookup of model types: model_type, name and main output media (image, video, audio, 3d, world) of the models whose type, name or family hold every word of query (case, spaces and dashes ignored: 'wan 2.2 text to video' finds Wan2.2 Text2video). Use it to turn a model the user names into its model_type; search gives capabilities, specialities and resolutions.", {"query": {"type": "string", "default": ""}, "output": {"type": "string", "enum": ["image", "video", "audio", "3d", "world"], "description": "Only models whose main output is this media (world: interactive world models, whose worlds are also videos)."}}))
+    search_def = paginated(action_def("Find models by name, capabilities or specialities (filters.installed=true for installed models only). query matches substrings without regard to case. Names, IDs and families ignore spaces, hyphens and underscores. Descriptions match literally. Set filters.main_output to the requested media kind. specialities matches all named strengths or aliases, ignoring plural forms; only when no exact matches exist, returns partial matches with missing, word-match or substring evidence. Results sort by speciality relevance, then models dedicated to the filtered main_output, then matching speed/size preferences (both, one, neither), then installed models first. Without query or specialities, results are compact rows; read details with wangp_model. Prime inherits its live preferences; standalone MCP is neutral. Override preferences for this request only, using 'any' for no preference. accelerated='native' uses defaults; 'profiles' offers accelerator profiles; 'none' has none. size='lighter'/'large' is relative, not GB or a quality score. templates names the ready-made recipes built on a model as 'task/template', the form a generation's template setting takes (readable with the templates tool).", {"query": {"type": "string", "default": ""}, "filters": filter_schema, "specialities": {"type": "array", "items": {"type": "string", "minLength": 1}}, "preferences": {"type": "object", "properties": {"speed": {"type": "string", "enum": ["fast", "standard", "any"]}, "size": {"type": "string", "enum": ["smaller", "larger", "any"]}}, "additionalProperties": False}}))
+    lookup_def = paginated(action_def("Light lookup of model types: model_type, name, installed and main output media (image, video, audio, 3d, world) of the models whose type, name or family hold every word of query (case, spaces and dashes ignored: 'wan 2.2 text to video' finds Wan2.2 Text2video). Use it to turn a model the user names into its model_type; search gives capabilities, specialities and resolutions.", {"query": {"type": "string", "default": ""}, "output": {"type": "string", "enum": ["image", "video", "audio", "3d", "world"], "description": "Only models whose main output is this media (world: interactive world models, whose worlds are also videos)."}}))
     specialities_def = paginated(action_def("List declared model specialities and aliases, optionally filtered by model capabilities. Use returned names in search.specialities. Search directly first: plurals and aliases already match, so list the catalog only if a search finds nothing.", {"filters": filter_schema}))
     specialities_def["_summary"] = "List declared model specialities and aliases, only when a search by specialities finds nothing: search already matches plurals and aliases."
 
@@ -385,7 +408,7 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
 
     @mcp.tool()
     def wangp_models(action: str | None = None, arguments: dict[str, Any] | None = None, query: str | None = None) -> dict[str, Any]:
-        """Find models for a need, by name (query) or by output, inputs, capabilities, specialities and speed/size preferences, and identify the ones to examine."""
+        """Find models by name, output, inputs, capabilities, specialities and speed/size preferences. For a named model and known output use action='search' with query and filters.main_output inside arguments."""
         if query is not None:
             if action is not None or arguments is not None:
                 raise ValueError("Pass query alone, or use action='search' with query inside arguments alongside advanced filters.")
@@ -400,7 +423,7 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
             if not arguments.get("cursor"):
                 records = [record for record in session.list_model_metadata() if not output or output in (record.get("main_output") or [])]
                 found, complete = match_models(query, records)
-                rows = [lookup_row(record) for record in found]
+                rows = installation_status([lookup_row(record) for record in found])
                 if query and not complete:
                     metadata = {"match": "partial", "note": "No model holds every word of the query: these hold the most. Use fewer or other words." if rows else "No model matches: use fewer words, or search with filters."}
             result = collection(["models", "lookup", query, output], rows, arguments, "models", metadata=metadata)
@@ -409,6 +432,7 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
             return result
         filters = dict(arguments.get("filters", {}))
         required = filters.pop("capabilities", [])
+        installed = filters.pop("installed", None)
         filters["query"] = arguments.get("query", "") or None
         specialities = arguments.get("specialities", [])
         preferences = {}
@@ -420,6 +444,8 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         records, metadata = None, None
         if not arguments.get("cursor"):
             records = session.list_model_metadata(include_selection=True, **({"include_resolution_unknown": True} if filters.get("resolution") else {}), **filters)
+            if installed is not None:
+                records = installation_status(records, installed)
             unknown_count = 0
             if filters.get("resolution"):
                 unknown_count = sum(record["resolution_assessment"]["status"] == "unknown" for record in records)
@@ -430,7 +456,10 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
             else:
                 # Required capabilities stay strict: without a full match, return the nearest models and what each lacks.
                 fewest = min(map(len, missing.values()), default=0)
-                records, match = rank_models([record for record in records if len(missing[record["model_type"]]) == fewest], specialities, preferences, filters.get("main_output"))
+                candidates = [record for record in records if len(missing[record["model_type"]]) == fewest]
+                if installed is None:
+                    candidates = installation_status(candidates)
+                records, match = rank_models(candidates, specialities, preferences, filters.get("main_output"))
                 metadata = {"match": match, "preferences": preferences}
                 if fewest:
                     metadata["note"] = "No model has every required capability; these nearest models lack the capabilities in missing_capabilities."
@@ -441,10 +470,10 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
                 records = [{**core._compact_deepy_model_metadata(item), **({"specialities": [entry["name"] for entry in item["specialities"]]} if item.get("specialities") else {}),
                             **({"templates": templates[item["model_type"]]} if item["model_type"] in templates else {}), **({"missing_capabilities": missing[item["model_type"]]} if fewest else {})} for item in records]
                 if not filters["query"] and not specialities:  # browsing: identify models compactly
-                    records = [{key: item[key] for key in ("model_type", "name", "accelerated", "size", "specialities", "templates", "missing_capabilities", "resolution_budget", "resolution_budget_tiled", "resolution_min", "max_width", "max_height", "lock_resolutions", "allowed_resolutions", "vae_block_size", "resolution_assessment") if key in item} for item in records]
+                    records = [{key: item[key] for key in ("model_type", "name", "installed", "accelerated", "size", "specialities", "templates", "missing_capabilities", "max_duration_seconds", "resolution_budget", "resolution_budget_tiled", "resolution_min", "max_width", "max_height", "lock_resolutions", "allowed_resolutions", "vae_block_size", "resolution_assessment") if key in item} for item in records]
             if filters.get("resolution"):
                 metadata = {**(metadata or {}), "resolution_unknown_count": unknown_count}
-        result = collection(["models", action, filters, required, specialities, arguments.get("preferences", {})], records, arguments, "specialities" if action == "specialities" else "models", metadata=metadata)
+        result = collection(["models", action, filters, installed, required, specialities, arguments.get("preferences", {})], records, arguments, "specialities" if action == "specialities" else "models", metadata=metadata)
         if result["has_more"]:
             result["next_call"] = {"action": action, "arguments": {**arguments, "cursor": result["next_cursor"]}}
         return result
@@ -504,6 +533,7 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
             result = operations["wangp_model"](model_type, view="schema" if action == "capabilities" else action)
             if action == "capabilities":
                 result["metadata"].update(session.get_model_selection_metadata(model_type))
+                result["metadata"] = installation_status([result["metadata"]])[0]
                 model_def = session.get_model_def(model_type)
                 for property_name, route in (("infos", "input_guidance"), ("prompt_infos", "prompt_guidance")):
                     help_text = model_def.get(f"deepy_{property_name}", model_def.get(property_name)) if agent_help else model_def.get(property_name)
@@ -563,14 +593,20 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
             settings["custom_settings"] = {key: value for key, value in settings["custom_settings"].items() if key in visible}
             if not settings["custom_settings"]:
                 del settings["custom_settings"]
-        metadata = core._compact_deepy_model_metadata(session.get_model_metadata(result["settings"]["model_type"]))
+        model = session.get_model_metadata(result["settings"]["model_type"])
+        metadata = core._compact_deepy_model_metadata(installation_status([model])[0])
         # model information, kept apart so that it is not copied into settings
-        result["model"] = {key: metadata[key] for key in ("accelerated", "video_edit", "media_inputs", "resolution_budget", "resolution_budget_tiled", "resolution_min", "max_width", "max_height", "lock_resolutions", "allowed_resolutions", "vae_block_size") if key in metadata}
+        result["model"] = {key: metadata[key] for key in ("installed", "accelerated", "video_edit", "media_inputs", "resolution_budget", "resolution_budget_tiled", "resolution_min", "max_width", "max_height", "lock_resolutions", "allowed_resolutions", "vae_block_size") if key in metadata}
         if result["general_properties_active"]:
             result["notes"] = "These settings already include the active general_properties; apply the user's explicit values last."
         model_type, model_def = result["settings"]["model_type"], session.get_model_def(result["settings"]["model_type"])
-        for property_name, route in (("infos", "input_guidance"), ("prompt_infos", "prompt_guidance")):  # the model's own help, as wangp_model defaults routes it
-            if model_def.get(f"deepy_{property_name}", model_def.get(property_name)) if agent_help else model_def.get(property_name):
+        for property_name, route in (("infos", "input_guidance"), ("prompt_infos", "prompt_guidance")):
+            key = f"deepy_{property_name}" if agent_help and f"deepy_{property_name}" in model_def else property_name
+            if not model_def.get(key):
+                continue
+            if extended and key == "deepy_prompt_infos":
+                result["prompt_infos"] = model_def[key]
+            else:
                 result[route] = f'wangp_model(model_type="{model_type}", action="definition", arguments={{"property": "{property_name}"}})'
         return result
 
@@ -589,7 +625,7 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         return {**result, **template_names(tool_id, records)}
 
     if extended:
-        template_help = "Deepy's reusable generation recipes by task (image, video, speech, music, 3D, worlds): browse them and read their full settings, including the user's configured defaults."
+        template_help = "Browse Deepy's generation recipes by task. Read the configured default or a named template for its settings and the model's compact prompt_infos when available."
         template_parameters = {"type": "object", "properties": {
             "task": {"type": "string", "enum": list(DEEPY_USAGES), "description": "; ".join(f"{name}: {usage}" for name, usage in DEEPY_USAGES.items())},
             "template": {"type": "string", "minLength": 1, "description": "A template name, or default for the configured default."},
@@ -628,6 +664,7 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
                         row["specialities"] = [entry["name"] for entry in model["specialities"]]
                     row["input_modes"] = {key: settings[key] for key in ("image_prompt_type", "video_prompt_type", "audio_prompt_type") if settings.get(key)}
                     records.append(row)
+                records = installation_status(records)
                 metadata = {"task": task, "default_template": group["default_template"], "notes": TEMPLATE_ROWS_NOTE}
             result = collection(["templates", task], records, {"limit": limit, "cursor": cursor}, "templates", metadata)
             if result["has_more"]:
@@ -655,10 +692,8 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
                 return collection(["gallery", kind, selected], [], arguments, "media", {"note": "WanGP shows a workspace agents may not see (Configuration > Agents > Workspaces Agents Can See), so its selection is not available."})
             metadata["selection_workspace"] = {"workspace_id": workspace["id"], "name": workspace["name"]}
         if not cursor:
-            core._gallery_records(session, media_type=kind, limit=500, viewed=bool(viewed))
-            with core._GALLERY_LOCK:
-                snapshot = copy.deepcopy(list(core._gallery_history(session).values()))
-            ordered = [record for record in reversed(snapshot) if (kind == "all" or record["media_type"] == kind) and (not selected or record["selected"])]
+            ordered = core._gallery_records(session, media_type=kind, limit=None, viewed=bool(viewed), selected_only=selected)
+            ordered.reverse()
             if any(record["media_type"] == "world" for record in ordered):
                 metadata["worlds"] = "The user explores a world in the Worlds gallery; its video is in the image/video gallery, and wangp_io info on the world's media_id lists its segments."
             if kind == "all":
@@ -1114,6 +1149,17 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
             return CallToolResult(content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=False)), *images], structuredContent=result)
         return result
 
+    prime_queue = getattr(session, "_prime_queue", None) if deepy_help else None
+    queue_properties = {"queue": {"type": "string", "enum": ["next", "append", "replace"],
+        "description": "next or append queues without waiting, after the current task or at the end. During a summon next is the default. Only replace cancels the suspended task on admission, when explicitly requested."}} if prime_queue else {}
+
+    def submit_media(queue, submit):
+        if prime_queue:
+            return prime_queue.submit(queue, submit)
+        if queue is not None:
+            raise ValueError("queue is available only in Prime chat.")
+        return submit()
+
     wait_properties = {
         "wait": {"type": "boolean", "default": True, **({} if allow_async else {"const": True})},
         "timeout_s": {"type": ["number", "null"], "minimum": 0, "default": None},
@@ -1157,17 +1203,17 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         def wangp_validate(settings: dict[str, Any] | list[dict[str, Any]] | None = None, media: str | None = None, process: str | None = None, parameters: dict[str, Any] | None = None, detail: Literal["summary", "full"] = "summary") -> dict[str, Any]:
             return public_media_result(operations["wangp_validate"](expand_templates(settings), media, process, parameters, detail), virtualize=virtualize)
 
-    generate_parameters = {"type": "object", "properties": {"settings": {"anyOf": [generation_settings, {"type": "array", "items": {"type": "object"}, "minItems": 1}]}, **wait_properties, **request_properties},
+    generate_parameters = {"type": "object", "properties": {"settings": {"anyOf": [generation_settings, {"type": "array", "items": {"type": "object"}, "minItems": 1}]}, **wait_properties, **request_properties, **queue_properties},
                            "required": ["settings"], "additionalProperties": False}
 
     @mcp.tool(description=generate_help)
-    def wangp_generate(settings: dict[str, Any] | list[dict[str, Any]] | None = None, event_limit: int = 0, wait: bool = True, timeout_s: float | None = None, action: str | None = None, arguments: dict[str, Any] | None = None, request_id: str | None = None) -> dict[str, Any]:
+    def wangp_generate(settings: dict[str, Any] | list[dict[str, Any]] | None = None, event_limit: int = 0, wait: bool = True, timeout_s: float | None = None, action: str | None = None, arguments: dict[str, Any] | None = None, request_id: str | None = None, queue: Literal["next", "append", "replace"] | None = None) -> dict[str, Any]:
         if request_id is not None and not extended:
             raise ValueError("request_id requires MCP v2.1.")
         if settings is None:
             # Earlier v2 clients called {"action": "generate", "arguments": {"source": ...}}; accepted, no longer advertised.
             if action == "generate" and isinstance(arguments, dict) and "source" in arguments:
-                return wangp_generate(arguments["source"], **{key: arguments[key] for key in ("event_limit", "wait", "timeout_s") if key in arguments})
+                return wangp_generate(arguments["source"], queue=queue, **{key: arguments[key] for key in ("event_limit", "wait", "timeout_s") if key in arguments})
             raise ValueError('settings is required: {"settings": {"model_type": "...", "prompt": "...", ...}}, or a list of settings objects for a batch. Nothing was submitted.')
         if action is not None or arguments is not None:
             raise ValueError("Pass settings alone, without action or arguments. Nothing was submitted.")
@@ -1175,7 +1221,8 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
             raise ValueError("wait=false is unavailable: asynchronous execution is disabled. Nothing was submitted.")
         options = {"wait": wait, "timeout_s": timeout_s, "event_limit": event_limit}
         settings = expand_templates(settings)
-        response = finish(jobs.once(request_id, {"operation": "generate", "settings": settings}, lambda: operations["wangp_generate"](settings, wait=False, event_limit=event_limit)), options)
+        payload = {"operation": "generate", "settings": settings, **({"queue": queue} if queue else {})}
+        response = finish(jobs.once(request_id, payload, lambda: submit_media(queue, lambda: operations["wangp_generate"](settings, wait=False, event_limit=event_limit))), options)
         if extended:  # the model's alignment can change the requested size: overlays and anchors should match the generated one
             changes = [canvas_change(item) for item in (settings if isinstance(settings, list) else [settings])]
             if any(changes):
@@ -1210,10 +1257,10 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         aligned = resolutions.assess_resolution(model_def, resolution, effective.get("guidance_phases", 1), effective.get("video_prompt_type", ""))["aligned"]
         return {"requested": resolution, "generated": aligned} if resolutions.parse_resolution(aligned) != resolutions.parse_resolution(resolution) else None
 
-    postprocess_controls = [*wait_properties, *request_properties]
+    postprocess_controls = [*wait_properties, *request_properties, *queue_properties]
 
     @mcp.tool()
-    def wangp_postprocess(media: str, action: str | None = None, arguments: dict[str, Any] | None = None, wait: bool = True, timeout_s: float | None = None, event_limit: int = 0, request_id: str | None = None) -> dict[str, Any]:
+    def wangp_postprocess(media: str, action: str | None = None, arguments: dict[str, Any] | None = None, wait: bool = True, timeout_s: float | None = None, event_limit: int = 0, request_id: str | None = None, queue: Literal["next", "append", "replace"] | None = None) -> dict[str, Any]:
         """Discover and apply image, video, audio or 3D mesh treatments: upscaling, refinement, interpolation, sound processing, mesh refinement and texturing. media is the media ID or path to process, or "image", "video", "audio" or "3d" with no action to list the treatments of that media."""
         from postprocessing import catalog
         from shared.utils import mesh_postprocessing
@@ -1230,8 +1277,9 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
             raise ValueError("request_id requires MCP v2.1.")
         if not controls["wait"] and not allow_async:
             raise ValueError("wait=false is unavailable: asynchronous execution is disabled. Nothing was executed.")
+        payload = {"operation": "postprocess", "media": media, "process": action, "parameters": arguments, **({"queue": queue} if queue else {})}
         if controls["request_id"]:
-            existing = jobs.existing(controls["request_id"], {"operation": "postprocess", "media": media, "process": action, "parameters": arguments})
+            existing = jobs.existing(controls["request_id"], payload)
             if existing is not None:
                 return finish(existing, controls)
 
@@ -1263,6 +1311,8 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
                 if parameter.get("required"):  # as catalog.normalize_parameters enforces it, a UI default (an empty image list) included
                     required.append(name)
             actions[process["id"]] = action_def(process["description"], properties, required)
+            if "realtime" in process:
+                actions[process["id"]]["realtime"] = process["realtime"]
             actions[process["id"]]["limitations"] = f"Execute with the concrete media ID or authorized path as the top-level media, beside action and arguments; job controls ({', '.join(postprocess_controls)}) go at the top level too. " + wait_help
             if dimensions and process["type"] == catalog.PROCESS_TYPE_SPATIAL_UPSAMPLING and "enum" in properties.get("multiplier", {}):
                 actions[process["id"]]["approximate_output_dimensions"] = {f"{multiplier:g}": f"{round(dimensions[0] * multiplier)}x{round(dimensions[1] * multiplier)}" for multiplier in properties["multiplier"]["enum"]}
@@ -1275,10 +1325,12 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         response = invocation(actions, action, arguments, signatures=signatures, seen=contracts_seen)
         if response is not None:
             response["media_type"] = kind
+            if kind == "video" and response["status"] == "discovery":
+                response["realtime"] = [name for name, definition in actions.items() if definition.get("realtime")]
             return response
         if not concrete:
             raise ValueError("Execution requires a concrete Gallery media ID or authorized path as the top-level media, not a media type.")
-        initial = jobs.once(controls["request_id"], {"operation": "postprocess", "media": media, "process": action, "parameters": arguments}, lambda: operations["wangp_postprocess"](media_id=media if core._is_media_id(media) else None, path=None if core._is_media_id(media) else media, process=action, parameters=arguments))
+        initial = jobs.once(controls["request_id"], payload, lambda: submit_media(queue, lambda: operations["wangp_postprocess"](media_id=media if core._is_media_id(media) else None, path=None if core._is_media_id(media) else media, process=action, parameters=arguments)))
         return finish(initial, controls)
 
     session_operations = {name: operations[f"wangp_{name}"] for name in ("get_job", "cancel_job", "notify")}
@@ -1302,22 +1354,84 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         session_actions["wait_jobs"] = action_def("Wait up to wait_s seconds until any (default) or all of the listed jobs finish, then return every job's state; status is timeout if the condition was not met.",
                                                   {"job_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 50}, "mode": {"type": "string", "enum": ["any", "all"], "default": "any"}, "wait_s": {"type": "number", "minimum": 0, "maximum": 600, "default": 60}}, ["job_ids"])
         session_actions["cancel_job"]["parameters"]["properties"]["event_limit"] = event_limit
-    if not deepy_help:
+    if prime_queue:
+        queue_id = {"type": "string", "minLength": 1}
+        session_actions["list_queue"] = paginated(action_def("List this workspace's running, suspended and waiting tasks with stable queue_id, elapsed time when running and prompt excerpts (data only)."))
+        session_actions["cancel_queue_task"] = action_def("Cancel one waiting or explicitly suspended task by queue_id from list_queue, only when requested. A task that started since listing is protected.", {"queue_id": queue_id}, ["queue_id"])
+        session_actions["move_queue_task"] = action_def("Move a waiting task to next, last or before another waiting task by queue_id. Supply before_queue_id only for before. Keep other clients' tasks in order unless explicitly asked.",
+            {"queue_id": queue_id, "destination": {"type": "string", "enum": ["next", "last", "before"]}, "before_queue_id": queue_id}, ["queue_id", "destination"])
+        if prime_queue.events:
+            session_actions.update(prime_queue.events.actions(action_def))
+            session_actions["continue_after"] = action_def("Go on with this request once its queued jobs finish: WanGP calls you back with their results. Finish your turn after this call. The last call of a turn sets then for all its jobs.",
+                {"job_ids": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 50}, "then": {"type": "string", "minLength": 1, "maxLength": 600, "description": "What remains to do in this request once they finish."}}, ["job_ids", "then"])
+    elif not deepy_help:
         session_actions["list_queue"] = paginated(action_def("List all waiting and running tasks in the connected generation queue, including UI tasks. Returns total_count, queued_count (waiting only), running_count and per-task queue_id for cancel_queue_task. A batch contributes one entry per task; completed tasks are omitted."))
         session_actions["list_queue"]["example"] = {"action": "list_queue", "arguments": {}}
         session_actions["cancel_queue_task"] = action_def("Cancel exactly one queue task using queue_id from list_queue. Waiting tasks are removed; running tasks receive an abort request. Other tasks in the batch remain queued. A stale/unknown ID is rejected without cancelling another task.", {"queue_id": {"type": "string", "minLength": 1}}, ["queue_id"])
         session_actions["cancel_queue_task"]["example"] = {"action": "cancel_queue_task", "arguments": {"queue_id": "<queue_id from list_queue>"}}
 
+    publisher = getattr(session, "_publisher", None) if deepy_help else None
+    if publisher:
+        properties = {"title": {"type": "string", "maxLength": 120}, "summary": {"type": "string", "maxLength": 300, "description": "One or two sentences, shown in the list and in the notification."},
+                      "text": {"type": "string", "description": "The document in Markdown. Images, video and audio by attachment name: ![Sales](sales.png)."},
+                      "path": {"type": "string", "description": "Instead of text: a Markdown file of this session."},
+                      "attachments": {"type": "array", "items": {"type": "string", "minLength": 1}, "maxItems": 20, "description": "Gallery media IDs or readable paths, copied into the publication. Web images must be downloaded first."}}
+        if publisher.scheduled:
+            for name in ("notify", "cancel_queue_task"):  # WanGP sends the notification; the queue's other tasks are the user's
+                session_actions.pop(name, None)
+            properties.update(nothing_new={"type": "boolean", "description": "Alone with reason: nothing worth publishing this time. No publication and no notification."}, reason={"type": "string", "maxLength": 300})
+        session_actions["publish"] = action_def("Publish a finished document to the user's Deepy Jobs screen, Publications tab (also available as PDF). " + (
+            "Call it once, at the end; a second call replaces the first." if publisher.scheduled else "Only when the user asks to publish or for a report to keep. Each call adds a publication."), properties, [] if publisher.scheduled else ["title", "summary"])
+        if publisher.scheduled:
+            session_actions["publish"]["parameters"]["oneOf"] = [{"required": ["title", "summary"]}, {"required": ["nothing_new", "reason"]}]
+        session_actions["publish"]["example"] = {"action": "publish", "arguments": {"title": "Weekly sales", "summary": "Sales rose 4 % in week 51.", "text": "## Result\n\n![Sales](sales.png)", "attachments": ["@session_documents/sales.png"]}}
+
+    def publish(title="", summary="", text=None, path=None, attachments=(), nothing_new=False, reason=""):
+        if nothing_new:
+            if title or summary or text or path or attachments or not reason.strip():
+                raise ValueError("nothing_new goes with reason only. Nothing was published.")
+            return publisher.nothing_new(reason.strip())
+        if (text is None) == (path is None):
+            raise ValueError("Give the document as text or as path, one of them. Nothing was published.")
+        if path is not None:
+            source = policy.require_read(path, file=True)
+            if source.stat().st_size > 2_000_000:
+                raise ValueError("The document is larger than 2 MB. Nothing was published.")
+            text = source.read_text(encoding="utf-8")
+        row = publisher.publish(title, summary, text, [(item, core._resolve_mcp_media_reference(session, item, "attachments", policy.read_enabled, policy)) for item in attachments])
+        return {"status": "published", "publication_id": row["id"], "title": row["title"], "attachments": row["attachments"], "link": f"publications/?id={row['id']}", "info": "The user finds it in Deepy Jobs, Publications tab; the PDF follows by itself."}
+
     @mcp.tool()
     def wangp_session(action: str | None = None, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         """Track or cancel generation and post-processing jobs, send configured notifications, and transfer authorized files or Gallery media when supported."""
-        response = invocation(session_actions, action, arguments, signatures=signatures, seen=contracts_seen)
+        actions = session_actions
+        if prime_queue and prime_queue.reporting:
+            actions = {name: definition for name, definition in actions.items() if name in prime_queue.report_actions}
+        response = invocation(actions, action, arguments, signatures=signatures, seen=contracts_seen)
         if response is not None:
             return response
+        if action == "publish":
+            return publish(**arguments)
         if action == "list_queue":
-            snapshot = session.list_queue() if not arguments.get("cursor") else {}
+            snapshot = {} if arguments.get("cursor") else prime_queue.snapshot() if prime_queue else session.list_queue()
             tasks = snapshot.pop("tasks", [])
             return collection({"tool": "session", "action": action}, tasks, arguments, key="tasks", metadata=snapshot)
+        if prime_queue:
+            if action == "cancel_queue_task":
+                return prime_queue.cancel(**arguments)
+            if action == "move_queue_task":
+                return prime_queue.move(**arguments)
+            if action == "continue_after":
+                records = [jobs.get(job_id) for job_id in arguments["job_ids"]]
+                if prime_queue.continue_after([record for record in records if not isinstance(record, RecoveredJob) and not record.done], arguments["then"]):
+                    return {"status": "waiting", "info": "Finish your turn now: WanGP calls you back with the results. Do not wait or submit again."}
+                return {"status": "done", "jobs": [present_job(record.snapshot(event_limit=0)) for record in records], "info": "Already finished: go on with these results now. No callback follows."}
+            if action in ("subscribe", "unsubscribe", "list_subscriptions"):
+                return prime_queue.events.call(action, arguments, jobs)
+            if prime_queue.suspended and action == "cancel_job":
+                raise ValueError("During a summon cancel only the requested task by queue_id with cancel_queue_task.")
+            if (prime_queue.suspended or prime_queue.reporting) and action in ("get_job", "wait_jobs"):
+                arguments = {**arguments, "wait_s": 0}
         if action == "cancel_queue_task":
             return session.cancel_queue_task(**arguments)
         if action in {"get_job", "wait_jobs"} and extended:
@@ -1413,7 +1527,13 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
     postprocess_properties = mcp._tool_manager.get_tool("wangp_postprocess").parameters["properties"]
     for key in JOB_CONTROLS:
         postprocess_properties.pop(key)
-    postprocess_properties.update(wait_properties, **request_properties)
+    postprocess_properties.pop("queue", None)
+    postprocess_properties.update(wait_properties, **request_properties, **queue_properties)
+    if prime_queue:
+        session_tool = mcp._tool_manager.get_tool("wangp_session")
+        session_tool.description = "Check jobs, list, reorder or cancel queue tasks, send notifications. Omit action for discovery."
+        if prime_queue.events:
+            session_tool.description += " Use action=subscribe for timers, job events and timed cancellation. Never sleep."
     readable_argument_errors(mcp._tool_manager)
 
     @mcp.resource(WORKFLOWS_URI, name="workflows", description="WanGP workflows index: one line per section (templates and profiles, media inputs, post-processing and utilities, Python sandbox, speech and chained media, visual verification, extraction, long video, prompt files, file search, audio checks) with the URI that reads that section alone.", mime_type="text/markdown")

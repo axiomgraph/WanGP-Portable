@@ -6,6 +6,44 @@ registered in `postprocessing/spatial_upsamplers.py`. Each upsampler declares it
 capabilities through a handler object; the registry owns dropdown state, value
 parsing, validation helpers, config nesting, downloads and dispatch.
 
+## Real-time video
+
+Vidu S3 Avatar, Vidu S3 Edit, Loxi-Edit and WearAct use `"model_upsamplers": {"spatial": "realtime", "temporal": "realtime"}`.
+The live menus and generation validation resolve these slots from the registered handlers. Late Post Processing keeps the full list.
+A slot can still specify an explicit list of method IDs. A 3D model that runs the 3D Refiner and the Texturer on its mesh itself, such as
+ActionMesh V2 before it animates the mesh, uses `{"spatial": "3d", "temporal": "3d"}`: WanGP then does not run them after the generation.
+
+For a real-time video processor, declare `"realtime": true` in `query_upsampler_def()` or `query_temporal_upsampler_def()`
+and implement `open_stream(value, width, height, fps, parameter_values)`. The stream exposes `output_width`, `output_height`,
+`frame_multiplier`, `warmup()`, `process_frames(frames, emit=None)` and `release()`. Consume contiguous chunks of RGB byte
+frames in order. Return the processed frames or publish each piece through `emit` and return the frame count. Maintain any
+history across calls. An optional `restart()` resets history when Soulmancer hands off a matching spatial stream to another turn.
+
+Deepy's `wangp_postprocess(media="video")` lists available live method IDs under `realtime`. The action contract and the
+processor catalog report a boolean for each upsampler. Installation status is separate. A real-time processor supports
+streaming, though its speed on a given GPU depends on frame size and the workload alongside it.
+
+**FSRCNN** supports ×1.5 and ×2 for images and video. It runs the [original FSRCNN network](https://github.com/Saafke/FSRCNN_Tensorflow)
+at ×2 on luminance, resizes that result for ×1.5 and interpolates color and alpha at the output size. The
+[converted FP16 weights and license](https://huggingface.co/DeepBeepMeep/Wan2.1/tree/main/FSRCNN) download on demand.
+
+## ObsSplat video upsampling
+
+Select **ObsSplat** in Spatial Upsampling for **2×** or **4×** resolution, or in Temporal Upsampling for **2×** frame rate.
+The temporal option alone keeps every original frame and fills the gaps. Selecting ObsSplat in both menus automatically
+shares motion estimation and reconstruction in one pass. Mixing methods keeps the usual temporal-then-spatial order.
+The same choices work during generation, on models with live upsampling, and in Late Post Processing.
+For example, choosing 2× in both menus turns a 640 × 360 video at 24 fps into a 1280 × 720 video at 48 fps.
+Each pair of source frames gains one midpoint, so 25 frames become 49 with the same first and last timestamps.
+
+Start with a small input for live video. [ObsSplat](https://github.com/latrixlabs/obs-splat) reconstructs at 4× internally
+even when you request 2× or only want more frames. For larger inputs, Late Post Processing gives the model more time
+to work. At a detected cut, the last picture holds until the new shot starts.
+
+Both selectors share one checkpoint. For manual installation, place the
+[ObsSplat weights](https://huggingface.co/LatrixLabs/obs-splat/blob/main/obssplat.safetensors)
+at `obssplat/obssplat.safetensors` under your checkpoints folder.
+
 ## Upsampler types
 
 **MiniMax H3 VAE** is available in Spatial Upsampling during H3 video or image
@@ -45,6 +83,14 @@ uses the shared FLUX.1 VAE and its own transformer, with postprocessor memory
 profile 0 and the shared transformer precision setting. INT8 selects ConvRot.
 Both ImageSR transformer variants download directly to the checkpoint root.
 [ImageSR checkpoint files](https://huggingface.co/DeepBeepMeep/Kandinsky5/tree/main)
+
+**Kandinsky ImageSR 2.0 Flash** is the lighter choice, with about half the
+weights to download and load. Besides ×2 and ×4 it offers **×1**, which sharpens
+and enhances a picture without changing its size. It has the same Creativity
+setting. Flash refines the whole picture at once instead of tile by tile, so its
+VRAM use grows with the output's size: for very large outputs on a small GPU,
+choose Kandinsky ImageSR 2.0. Both can invent fine textures and small lettering:
+lower Creativity when these must stay as they are.
 
 Kandinsky Video SR 2.0 is disabled in the upsampler registry.
 

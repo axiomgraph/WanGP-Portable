@@ -9,7 +9,7 @@ from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.modeling_utils import ModelMixin
 import numpy as np
 from typing import Union,Optional
-from mmgp import offload
+from mmgp import allocator, cuda_graphs, offload
 from mmgp.offload import get_cache, clear_caches
 from shared import attention_kit
 from shared.kernels import ops as kernels
@@ -31,6 +31,16 @@ __all__ = ['WanModel']
 HEAD_CHUNK_ROWS = 8192  # rows of the output head per chunk while the attention heads are split
 FFN_BY_ROWS = True  # comparison switch: False makes the FFN's normed and modulated input whole first
 CROSS_BY_CHUNKS = True  # comparison switch: False runs the text cross attention on all tokens at once (WanT2VCrossAttention.add_by_chunks_)
+
+
+def _wan_graph_key():
+    # Text cross-attention reads NAG from shared state, including the branch between one and two attention calls.
+    state = offload.shared_state
+    scale = state.get("_nag_scale") or 0
+    return FFN_BY_ROWS, CROSS_BY_CHUNKS, (scale, state.get("_nag_tau"), state.get("_nag_alpha")) if scale > 1 else None
+
+
+cuda_graphs.register_key(_wan_graph_key)
 
 
 def sinusoidal_embedding_1d(dim, position):
@@ -289,7 +299,7 @@ class WanSelfAttention(nn.Module):
         self.norm_k = WanRMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
 
 
-    def text_cross_attention(self, xlist, context, return_q = False):
+    def text_cross_attention(self, xlist, context, return_q=False, text_layer=None):
         x = xlist[0]
         xlist.clear()
         b, n, d = x.size(0), self.num_heads, self.head_dim
@@ -298,7 +308,10 @@ class WanSelfAttention(nn.Module):
         q = self.q(x)
         del x
         self.norm_q(q)
-        q= q.view(b, -1, n, d)
+        q = q.view(b, -1, n, d)
+        if text_layer is not None:
+            x = attention_kit.text_cross_attention(q, context, self.k, self.v, self.norm_k, text_layer, recycle_q=not return_q)
+            return x.flatten(2, 3), q if return_q else None
         k = self.k(context)
         self.norm_k(k)
         k = k.view(context.shape[0], -1, n, d)
@@ -363,7 +376,8 @@ class WanSelfAttention(nn.Module):
 
     def _norm_rope_(self, query, key, group, freqs):
         """attention_kit callback: norm_q/norm_k (over all heads) and RoPE of q and/or k in place (the tokens of group.rows when given)."""
-        if group.rows is not None:
+        token_start = group.rows.start if group.rows is not None else 0
+        if group.rows is not None and len(freqs) == 2:
             freqs = (freqs[0][group.rows.start:group.rows.stop], freqs[1][group.rows.start:group.rows.stop])
         for tensor, norm, heads, index in ((query, self.norm_q, group.q, 0), (key, self.norm_k, group.kv, 1)):
             if tensor is None:
@@ -373,7 +387,7 @@ class WanSelfAttention(nn.Module):
                 norm(rows)
             else:
                 kernels.mean_square_scale_(rows, group.mean_squares[index], norm.eps, norm.weight[heads.start * self.head_dim:heads.stop * self.head_dim])
-            apply_rotary_emb_single([tensor], freqs, head_first=False)
+            apply_rotary_emb_single([tensor], freqs, head_first=False, token_start=token_start)
 
     def forward(self, xlist, grid_sizes, freqs, block_mask = None, ref_target_masks = None, ref_images_count = 0, standin_phase =-1, lynx_ref_buffer = None, lynx_ref_scale = 0, sub_x_no=0, residual=None, gate=None):
         r"""
@@ -472,16 +486,19 @@ class WanT2VCrossAttention(WanSelfAttention):
 
     QUERY_CHUNK_BYTES = 64 << 20  # 16-bit queries of all heads per chunk of tokens (add_by_chunks_)
 
-    def add_by_chunks_(self, x, norm, context, attention_dtype):
+    def add_by_chunks_(self, x, norm, context, attention_dtype, *, fixed_layer=None, text_lengths=None):
         """x += cross_attn(norm(x)) by chunks of tokens: each chunk normed, projected, attended against the whole context, projected
         by o and added into its rows, so that neither norm(x) nor q nor the output of all tokens exists. Every step is row-wise: a
         chunk reads its own rows only, before its output is added to them."""
         b, tokens, dim = x.shape
         n, d = self.num_heads, self.head_dim
-        k = self.k(context)
-        self.norm_k(k)
-        k = k.view(context.shape[0], -1, n, d)
-        v = self.v(context).view(context.shape[0], -1, n, d)
+        if fixed_layer is None:
+            k = self.k(context)
+            self.norm_k(k)
+            k = k.view(context.shape[0], -1, n, d)
+            v = self.v(context).view(context.shape[0], -1, n, d)
+        else:
+            k, v = attention_kit.fixed_kv(fixed_layer, context, self.k, self.v, self.norm_k, n, d)
         chunk = max(128, self.QUERY_CHUNK_BYTES // (dim * 2) // 128 * 128)
         for item in range(b):
             item_k, item_v = (k[item:item + 1], v[item:item + 1]) if k.shape[0] > 1 else (k, v)
@@ -489,9 +506,14 @@ class WanT2VCrossAttention(WanSelfAttention):
                 rows = x[item:item + 1, start:start + chunk]
                 q = self.q(norm(rows).to(attention_dtype))
                 self.norm_q(q)
-                qkv_list = [q.view(1, -1, n, d), item_k, item_v]
-                q = None
-                attention = pay_attention(qkv_list, recycle_q=True).flatten(2, 3)
+                if fixed_layer is None:
+                    qkv_list = [q.view(1, -1, n, d), item_k, item_v]
+                    q = None
+                    attention = pay_attention(qkv_list, recycle_q=True, valid_lengths=text_lengths,
+                                              padding_mode="repeated" if text_lengths is not None else None).flatten(2, 3)
+                else:
+                    attention = attention_kit.fixed_attention(q.view(1, -1, n, d), item_k, item_v).flatten(2, 3)
+                    q = None
                 rows += self.o(attention).to(rows.dtype)
                 attention = None
         return x
@@ -502,7 +524,7 @@ class WanT2VCrossAttention(WanSelfAttention):
             x(Tensor): Shape [B, L1, C]
             context(Tensor): Shape [B, L2, C]
         """
-        x, q = self.text_cross_attention( xlist, context, return_q=lynx_ip_embeds is not None)
+        x, q = self.text_cross_attention(xlist, context, return_q=lynx_ip_embeds is not None, text_layer=kwargs.get("text_layer"))
         if lynx_ip_embeds is not None and self.to_k_ip is not None:
             if self.registers is not None:
                 from ..lynx.navit_utils import vector_to_list, merge_token_lists, list_to_vector
@@ -594,6 +616,25 @@ WAN_CROSSATTENTION_CLASSES = {
 
 
 class WanAttentionBlock(nn.Module):
+
+    # PyTorch packs these addresses beside scalar fields in elementwise kernels. Stable input slots
+    # let MMGP reuse the recording even at addresses indistinguishable from two adjacent integers.
+    cuda_graph_stage_parameters = ("self_attn.norm_q.weight", "self_attn.norm_k.weight",
+                                   "cross_attn.norm_q.weight", "cross_attn.norm_k.weight", "modulation.weight",
+                                   "norm3.weight", "norm3.bias")
+    # Only the projections themselves use their activation scales.
+    cuda_graph_skip_unused_scales = True
+
+    def cuda_graph_replay_key(self, x, *args, **kwargs):
+        # The ordinary Wan 2.2 block updates x in place. Its block number is only used by the auxiliary paths.
+        if (args or type(self) is not WanAttentionBlock or type(self.self_attn) is not WanSelfAttention
+                or type(self.cross_attn) is not WanT2VCrossAttention or self.block_id is not None
+                or kwargs.get("lynx_feature_extractor") or kwargs.get("standin_phase", -1) != -1
+                or any(kwargs.get(name) is not None for name in (
+                    "hints", "cam_emb", "block_mask", "audio_proj", "multitalk_audio", "multitalk_masks", "motion_vec",
+                    "lynx_ip_embeds", "lynx_ref_buffer", "animate2_generation", "taomate_audio"))):
+            return None
+        return (self.dim, self.ffn_dim, self.num_heads, self.window_size, self.qk_norm, self.cross_attn_norm, self.eps)
 
     def __init__(self,
                  cross_attn_type,
@@ -687,6 +728,7 @@ class WanAttentionBlock(nn.Module):
         animate2_generation = None,
         animate2_cached = False,
         taomate_audio = None,
+        text_lengths = None,
     ):
         r"""
         Args:
@@ -748,7 +790,7 @@ class WanAttentionBlock(nn.Module):
         del y
 
         if context is not None and CROSS_BY_CHUNKS and type(self.cross_attn) is WanT2VCrossAttention and lynx_ip_embeds is None and (offload.shared_state.get("_nag_scale", 0) <= 1 or len(context) == 1):
-            self.cross_attn.add_by_chunks_(x, self.norm3, context, attention_dtype)  # no norm3(x), q or output of all tokens
+            self.cross_attn.add_by_chunks_(x, self.norm3, context, attention_dtype, text_lengths=text_lengths)  # no norm3(x), q or output of all tokens
         elif context is not None:
             y = self.norm3(x)
             y = y.to(attention_dtype)
@@ -930,9 +972,10 @@ class Head(nn.Module):
         whole = batch * tokens * (dim * x.element_size() + (dim + self.head.out_features) * self.head.weight.element_size())  # the norm output, its copy, the head's output
         if batch * tokens <= HEAD_CHUNK_ROWS or not attention_kit.chunking_needed(x.device, whole, ("wan head", batch * tokens, dim)):
             x = modulate_frames(x, self.norm, e[0], e[1])
-            x= x.to(self.head.weight.dtype)
-            x = self.head(x)
-            return x
+            x = x.to(self.head.weight.dtype)
+            # Only the modulation and conversion are scratch. The prediction outlives the pool.
+            with allocator.normal_allocations():
+                return self.head(x)
         # Smart Inputs Chunker: the norm output and its copy in the head's dtype by chunks of rows, where the whole stream's
         # (with the other CFG branch's stream) would be the call's VRAM peak. cuBLAS sums the head's output in another order per row count.
         rows, segments, out = x.view(-1, dim), frame_segments(batch, tokens, e[0].shape[1]), None
@@ -942,7 +985,8 @@ class Head(nn.Module):
             spans = [(max(first, start) - start, min(last, stop) - start, row) for first, last, row in segments if first < stop and last > start]
             part = self.head(kernels.norm_modulate([rows[start:stop]], self.norm, e[0][0], e[1][0], spans).to(self.head.weight.dtype))
             if out is None:
-                out = part.new_empty((rows.shape[0], part.shape[-1]))
+                with allocator.normal_allocations():
+                    out = part.new_empty((rows.shape[0], part.shape[-1]))
             out[start:stop] = part
             part = None
         return out.view(batch, tokens, -1)
@@ -1584,6 +1628,21 @@ class WanModel(ModelMixin, ConfigMixin):
     
     EMBED_CHUNK_BYTES = 64 << 20  # 16-bit output of the patch embedding per chunk of latent frames (extreme low VRAM)
 
+    def _patch_into(self, out, x, dtype):
+        out.copy_(self._patch_embed(x, dtype))
+
+    def _pooled_patch_embed(self, x, dtype):
+        # The patch convolution has kernel = stride = patch_size and no padding.
+        grid = tuple(size // patch for size, patch in zip(x.shape[2:], self.patch_size))
+        target = cuda_graphs.free_buffer(self, (x.shape[0], math.prod(grid), self.dim), dtype, x.device)
+        if target is None:
+            return cuda_graphs.pooled(self.patch_embedding, self._patch_embed, x, dtype)
+        # Keep the 5D view for conditioning. Flattening it later gives back the
+        # contiguous token buffer. Only the convolution temporary uses scratch.
+        out = target.view(x.shape[0], *grid, self.dim).movedim(-1, 1)
+        cuda_graphs.pooled(self.patch_embedding, self._patch_into, out, x, dtype)
+        return out
+
     def _patch_embed(self, x, dtype):
         """patch_embedding(x).to(dtype); with extreme low VRAM (forced) by chunks of latent frames written into the output (the temporal
         kernel is one frame), so that the whole 16-bit embedding never sits beside it (Wan 2.1 720p 81 frames: 0.74 GB less at this
@@ -1669,6 +1728,7 @@ class WanModel(ModelMixin, ConfigMixin):
         uni3c_condition = None,
         taomate_reference = None,  # per branch: the reference canvas, one tensor shared by the branches using it, or None for the all-zero canvas
         taomate_audio = None,  # per branch: project_audio's tokens
+        context_lengths = None,
     ):
         # patch_dtype =  self.patch_embedding.weight.dtype
         modulation_dtype = self.time_projection[1].weight.dtype
@@ -1707,6 +1767,9 @@ class WanModel(ModelMixin, ConfigMixin):
             scail2_ref_latents_list = [scail2_ref_latents] * len(x_list)
         bernini_enabled = bernini_sources is not None
         animate2_enabled = animate2_ref_x is not None
+        # Stand-in and Lynx write Python caches indexed by layer. Replay cannot perform those writes.
+        graph = standin_ref is None and not lynx_feature_extractor and lynx_ref_buffer is None and not animate2_enabled
+        pool_stages = graph and getattr(pipeline, "pool_graph_stages", False)
         animate2_cache = get_cache("animate2_kv") if animate2_enabled and animate2_kv_cache != "Disabled" else None
         animate2_cached = animate2_cache is not None and len(animate2_cache.get("blocks", [])) == len(self.blocks)
         bernini_freqs_list = []
@@ -1758,7 +1821,11 @@ class WanModel(ModelMixin, ConfigMixin):
                         x = torch.cat([x] + source_tokens, dim=1)
                     source_tokens = cos_parts = sin_parts = None
                 elif not steadydancer:
-                    x = self._patch_embed(x, modulation_dtype)
+                    if pool_stages:
+                        with cuda_graphs.scope():
+                            x = self._pooled_patch_embed(x, modulation_dtype)
+                    else:
+                        x = self._patch_embed(x, modulation_dtype)
                     if camera_adapter_features is not None:
                         x += camera_adapter_features
                     if scail2_ref_mask is not None:
@@ -1868,6 +1935,10 @@ class WanModel(ModelMixin, ConfigMixin):
                     # the tokens' rows in order: a transposed view would be copied by every norm of every block (3 norms a block, each
                     # a temporary as large as the stream) and updated in place with strided writes; TaoMate's fused INT8 kernels write into them
                     x = x.flatten(2).transpose(1, 2).contiguous()
+                    if pool_stages and x.stride(0) != x.size(1) * x.size(2):
+                        # Normalize the singleton batch stride of the 5D view.
+                        # Leave an owning first-step tensor available for adoption.
+                        x = x.view(x.shape)
 
                 if vista_condition_tokens is not None:
                     x = torch.cat((x, vista_condition_tokens), dim=1)
@@ -1991,6 +2062,8 @@ class WanModel(ModelMixin, ConfigMixin):
         if not (self.any_kiwi_source or self.any_kiwi_ref or self.taomate):
             context = [self.text_embedding(u) for u in context]
 
+        if context_lengths is None or clip_fea is not None or self.any_kiwi_source or self.any_kiwi_ref or self.taomate:
+            context_lengths = [None] * len(context)
         if clip_fea is not None:
             context_clip = self.img_emb(clip_fea)  # bs x 257 x dim
             if steadydancer_clip_fea_c is not None:
@@ -2126,7 +2199,7 @@ class WanModel(ModelMixin, ConfigMixin):
                     if x_should_calc[i]: ori_hidden_states[i] = x_list[i].clone()
 
         # Smart Inputs Chunker Auto: the extreme low VRAM mode where the chunked self-attention would not fit
-        with self._plan_extreme(x_list[0]):
+        with self._plan_extreme(x_list[0]), cuda_graphs.scope(enabled=graph):
             if any(x_should_calc):
                 for block_idx, block in enumerate(self.blocks):
                     offload.shared_state["layer"] = block_idx
@@ -2170,7 +2243,7 @@ class WanModel(ModelMixin, ConfigMixin):
                     elif perturbation_layers is not None and block_idx in perturbation_layers:
                         if x_id != 0 or not x_should_calc[0]:
                             continue
-                        x_list[0] = block(x_list[0], context = context_list[0], audio_scale= audio_scale_list[0], e= e0, **kwargs)
+                        x_list[0] = block(x_list[0], context = context_list[0], text_lengths=context_lengths[0], audio_scale= audio_scale_list[0], e= e0, **kwargs)
                     else:
                         for i, (x, context, hints, audio_scale, multitalk_audio, multitalk_masks, should_calc, motion_vec, lynx_ip_embeds,lynx_ref_buffer) in enumerate(zip(x_list, context_list, hints_list, audio_scale_list, multitalk_audio_list, multitalk_masks_list, x_should_calc,motion_vec_list, lynx_ip_embeds_list,lynx_ref_buffer_list)):
                             if should_calc:
@@ -2180,7 +2253,9 @@ class WanModel(ModelMixin, ConfigMixin):
                                     block_kwargs["freqs"] = bernini_freqs_list[i]
                                 elif taomate_audio is not None:
                                     block_kwargs = dict(kwargs, taomate_audio=taomate_audio[i])
-                                x_list[i] = block(x, context = context, hints= hints, audio_scale= audio_scale, multitalk_audio = multitalk_audio, multitalk_masks =multitalk_masks, e= e0,  motion_vec = motion_vec, lynx_ip_embeds= lynx_ip_embeds, lynx_ref_buffer = lynx_ref_buffer, sub_x_no =i,  **block_kwargs)
+                                # Only the Lynx feature cache uses the branch index. Equal-shaped CFG branches share a graph.
+                                x_list[i] = block(x, context = context, text_lengths=context_lengths[i], hints= hints, audio_scale= audio_scale, multitalk_audio = multitalk_audio, multitalk_masks =multitalk_masks, e= e0,  motion_vec = motion_vec, lynx_ip_embeds= lynx_ip_embeds, lynx_ref_buffer = lynx_ref_buffer,
+                                                 sub_x_no=i if lynx_feature_extractor else 0, **block_kwargs)
                                 del x
                         context = hints = None
 
@@ -2230,7 +2305,12 @@ class WanModel(ModelMixin, ConfigMixin):
 
             # head
             head_input, x = [x], None
-            x = self.head(head_input, e)
+            if pool_stages:
+                with cuda_graphs.scope():
+                    # The head can resume independently while streamed blocks are still being placed.
+                    x = cuda_graphs.pooled(self.head, self.head, head_input, e)
+            else:
+                x = self.head(head_input, e)
 
             # unpatchify
             x = self.unpatchify(x, output_grid_sizes if output_grid_sizes is not None else grid_sizes)

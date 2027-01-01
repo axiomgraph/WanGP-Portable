@@ -12,28 +12,30 @@ import threading
 import uuid
 
 from .catalog import load_config
-from .checkpoints import remove_version
+from .checkpoints import remove_version, set_retention
 from .conda import discover_conda_environments
 from . import conda_transactions
+from .environment_storage import environment_usage
 from .environments import inspect_interpreter, installation_environments, interpreter_path, managed_record
 from .execute import Cancelled, ProcessRunner
 from .hardware import detect_hardware, select_device
 from .launch import application_command, launch_managed, manager_arguments, combined_arguments, launch_context
 from .manager_demo import create_demo
+from .manager_storage import discard_preview, load_preview, manager_storage, save_preview, start_preview
 from .plan import build_plan
 from .releases import create_release, load_release, source_path
 from .resolution import resolve_dependencies
 from .runtime import EnvironmentService, ensure_pip
 from .server_probe import require_free_port, wait_for_server
 from .sources import OFFICIAL_REPOSITORY, VERSION_FILE, cached_download_release, list_versions, remote_catalog, version_metadata
-from .state import InstallError, InstallationLock, atomic_json, inside, plain_path, read_json
-from .transactions import TransactionEngine, active_operation, identifier, operation_status, prepare_transaction, read_installation, version_history
+from .state import InstallError, InstallationLock, inside, plain_path, read_json
+from .transactions import TransactionEngine, active_operation, identifier, inspect_owned_source, prepare_transaction, read_installation, version_history
 from .uv import UvRuntime
 from .version import local_version
 
 
 PROTOCOL = 1
-ACTIONS = {"hardware", "conda_environments", "detect_installation", "catalog", "sources", "register", "inspect", "preview", "apply", "recover", "versions", "remove_version", "launch", "demo", "manager_update", "latest_versions"}
+ACTIONS = {"hardware", "conda_environments", "detect_installation", "catalog", "sources", "register", "inspect", "preview", "apply", "recover", "versions", "set_retention", "environment_usage", "manager_storage", "remove_version", "launch", "demo", "manager_update", "latest_versions"}
 
 
 def application_root(root):
@@ -56,12 +58,14 @@ def installation_info(root, python=None, data=None):
         active = conda["active"]
         kind = conda["ownership"]
         python = interpreter_path(active["environment"], kind)
-        return {"root": str(root), "name": root.name, "ownership": kind, "maintenance": kind, "python": python, "release": active["release_id"], "environment": active["environment"], "inspection": inspect_interpreter(python), "pending_operation": pending_conda}
+        return {"root": str(root), "name": root.name, "ownership": kind, "maintenance": kind, "python": python, "release": active["release_id"], "environment": active["environment"], "inspection": inspect_interpreter(python), "pending_operation": pending_conda,
+                "rollback_count": len(conda["history"]), "commit": active["commit"]}
     if (root / ".manager/installation.json").exists() or (root / ".manager/active_operation.json").exists():
         current = read_installation(root)
         pending = active_operation(root)
         active = current["active"] if current else None
         info = {"root": str(root), "name": root.name, "ownership": "managed", "python": str(interpreter_path(inside(root, active["environment"]))) if active else None, "release": active["release_id"] if active else None, "environment": active["environment"] if active else None, "generation": current["generation"] if current else 0, "pending_operation": pending}
+        info["rollback_count"] = len(current["history"]) if current else 0
         if data and root.parent.parent == Path(data) / "test-workspaces":
             info.update(name="Test installation", test_workspace=True, demo_releases=[{"version": version, "path": str(root.parent / ("release-" + version))} for version in ("1.0", "2.0")])
         return info
@@ -141,9 +145,39 @@ def snapshot_checkout(source, destination, release_id, runner, emit):
 
 
 def run_action(action, args, data, runtime, cancelled, emit, request_id):
+    preview = plan = None
+    if action == "preview":
+        if args["operation"] not in ("install", "update", "repair", "switch-version", "rollback"):
+            raise InstallError("invalid_operation", "Unknown installation action")
+        if sys.platform == "linux" and args["operation"] == "install" and args["profile"] != "Demo":
+            check_linux_install_tools(runtime)
+        preview = start_preview(data, args["root"], request_id, args.get("protected", []), emit)
+    elif action == "apply":
+        preview, plan = load_preview(data, args["preview_id"])
+    try:
+        if preview is not None:
+            root = plan["installation_root"] if plan else args["root"]
+            runtime = UvRuntime(runtime.executable, runtime.data_directory, runtime.offline, runtime.base_python,
+                                cache_directory=inside(root, ".manager/cache/uv"))
+        result = _run_action(action, args, data, runtime, cancelled, emit, request_id, preview, plan)
+    except Exception:
+        if action == "preview":
+            discard_preview(data, preview, emit)
+        raise
+    if action == "apply" and result["status"] == "succeeded":
+        discard_preview(data, preview, emit)
+    return result
+
+
+def _run_action(action, args, data, runtime, cancelled, emit, request_id, preview, plan):
     runner = ProcessRunner(data / "logs" / (request_id + ".log"), cancelled=cancelled.is_set, events=emit)
-    engine = TransactionEngine(runtime, events=emit, cancelled=cancelled.is_set)
-    conda_engine = conda_transactions.CondaTransactionEngine(runtime, events=emit, cancelled=cancelled.is_set)
+    preferences = data / "preferences.json"
+    settings = read_json(preferences) if action in ("preview", "apply", "environment_usage", "manager_storage", "remove_version") and preferences.exists() else {}
+    kernel_options = {"kernel_updates": settings.get("update_kernel_wheels", True), "registrations": settings.get("installations", [])}
+    engine = TransactionEngine(runtime, events=emit, cancelled=cancelled.is_set, **kernel_options)
+    conda_engine = conda_transactions.CondaTransactionEngine(runtime, events=emit, cancelled=cancelled.is_set, **kernel_options)
+    if action == "manager_storage":
+        return manager_storage(data, kernel_options["registrations"], args, runtime, runner, emit)
     if action == "hardware":
         return detect_hardware()
     if action == "conda_environments":
@@ -173,37 +207,42 @@ def run_action(action, args, data, runtime, cancelled, emit, request_id):
             return {**catalog_summary(config), "bundled": True, "release": version, "commit": args["commit"], "repository": args["repository"]}
         return source_catalog(args["source"])
     if action == "latest_versions":  # the newest official builds, for the update notice of the Overview: no progress shown
-        return list_versions(OFFICIAL_REPOSITORY, data, runner, lambda event: None)
+        return list_versions(OFFICIAL_REPOSITORY, data, runner, lambda event: None, refresh=True)
     if action == "sources":
         return list_versions(args.get("repository", OFFICIAL_REPOSITORY), data, runner, emit, refresh=bool(args.get("refresh", False)), page=args.get("page", 1), catalog_id=args.get("catalog_id"))
     if action in ("register", "inspect"):
         info = installation_info(args["root"], args.get("python") or None, data)
-        if action == "inspect" and info["python"]:
+        # Imported checkouts already inspected their interpreter. The overview
+        # only needs the active summary, never the full rollback inventory.
+        if action == "inspect" and info["python"] and "inspection" not in info:
             info["inspection"] = inspect_interpreter(info["python"])
-            if info["ownership"] == "managed":
-                info["operation"] = operation_status(info["root"])
+        if info["ownership"] == "external" and (Path(info["root"]) / ".git").exists():
+            # A version number alone cannot distinguish builds of the same release.
+            try:
+                info["commit"] = conda_transactions.revision(conda_transactions.git(Path(info["root"]), runner, "rev-parse", "HEAD"))
+            except (InstallError, OSError):
+                info["commit"] = None
         return info
+    if action == "set_retention":
+        return set_retention(args["root"], args["generation"], checkpoint=args.get("checkpoint"),
+                             pinned=args.get("pinned"), keep=args.get("keep"))
     if action == "versions":
         if conda_transactions.read_record(args["root"]) or args.get("maintenance") in ("conda", "venv"):
             return conda_transactions.version_history(args["root"])
         return version_history(args["root"])
+    if action == "environment_usage" or (action == "remove_version" and "selection" in args):
+        return environment_usage(args["root"], kernel_options["registrations"], scan=args.get("scan", False),
+                                 selection=args.get("selection"), confirmation=args["confirmation"] if action == "remove_version" else None,
+                                 emit=emit, check_cancelled=runner.check_cancelled)
     if action == "remove_version":
-        preferences = data / "preferences.json"
-        registrations = read_json(preferences)["installations"] if preferences.exists() else []
         emit({"type": "progress", "title": "Removing Saved Version", "message": "Checking which versions and installations use its environment"})
-        return remove_version(args["root"], args["checkpoint"], registrations)
+        return remove_version(args["root"], args["checkpoint"], kernel_options["registrations"])
     if action == "demo":
         target = data / "test-workspaces" / request_id[:12]
         emit({"type": "progress", "title": "Preparing Test Installation"})
         return create_demo(target)
     if action == "preview":
         operation = args["operation"]
-        if operation not in ("install", "update", "repair", "switch-version", "rollback"):
-            raise InstallError("invalid_operation", "Unknown installation action")
-        if sys.platform == "linux" and operation == "install" and args["profile"] != "Demo":
-            check_linux_install_tools(runtime)
-        preview = data / "previews" / request_id
-        preview.mkdir(parents=True, exist_ok=False)
         existing = installation_info(args["root"], args.get("python"), data) if operation != "install" else None
         is_conda = existing and existing.get("maintenance") in ("conda", "venv")
         if is_conda:
@@ -211,8 +250,20 @@ def run_action(action, args, data, runtime, cancelled, emit, request_id):
                 if existing["pending_operation"]:
                     raise InstallError("recovery_required", "Recover the interrupted Conda update first")
                 conda_transactions.git_state(plain_path(args["root"]), runner)
-        if operation == "rollback":
-            plan = conda_engine.prepare(args["root"], operation="rollback", checkpoint=args["checkpoint"]) if is_conda else prepare_transaction(args["root"], operation="rollback", checkpoint=args["checkpoint"], emit=emit, check_cancelled=runner.check_cancelled)
+        source_check = None
+        needs_repair = False
+        if existing and existing["ownership"] == "managed" and operation in ("update", "switch-version", "repair"):
+            source_check = inspect_owned_source(args["root"], emit=emit, check_cancelled=runner.check_cancelled)
+            _, manifest, observed = source_check
+            needs_repair = operation != "repair" and observed != manifest["files"]
+        if needs_repair or (operation == "repair" and args.get("source_only")):
+            if source_check is None:
+                raise InstallError("not_managed", "Only Manager installations can restore cached source files")
+            plan = prepare_transaction(args["root"], operation="repair", source_check=source_check, review_edits=True,
+                                       emit=emit, check_cancelled=runner.check_cancelled)
+        elif operation == "rollback":
+            options = {"operation": "rollback", "checkpoint": args["checkpoint"], "restore_kernels": args.get("restore_kernels", True)}
+            plan = conda_engine.prepare(args["root"], **options) if is_conda else prepare_transaction(args["root"], **options, emit=emit, check_cancelled=runner.check_cancelled)
         else:
             if args.get("repository"):
                 release = cached_download_release(args["repository"], args["commit"], inside(args["root"], ".manager/cache/sources"), runner, emit)
@@ -252,14 +303,27 @@ def run_action(action, args, data, runtime, cancelled, emit, request_id):
                 commit = args.get("commit") or conda_transactions.git(plain_path(repository), runner, "rev-parse", "HEAD")
                 plan = conda_engine.prepare(args["root"], python=existing["python"], release=release, resolution=preview / "resolution", repository=repository, commit=commit, operation=operation, environment_policy=policy)
             else:
-                plan = prepare_transaction(args["root"], release, preview / "resolution", operation=operation, environment_policy=policy, emit=emit, check_cancelled=runner.check_cancelled, environment_service=service)
-        atomic_json(preview / "transaction.json", plan)
-        return {"preview_id": request_id, "plan": plan}
+                plan = prepare_transaction(args["root"], release, preview / "resolution", operation=operation, environment_policy=policy,
+                                           emit=emit, check_cancelled=runner.check_cancelled, environment_service=service,
+                                           source_check=source_check, review_edits=operation == "repair", **kernel_options)
+        save_preview(data, preview, plan)
+        return {"preview_id": request_id, "plan": plan, "needs_repair": needs_repair}
     if action == "apply":
-        path = inside(data, f"previews/{identifier(args['preview_id'])}/transaction.json")
-        plan = read_json(path)
-        outcome = conda_engine.apply(plan) if plan.get("backend") == "conda" else engine.apply(plan)
+        restore = plan["operation"] == "repair" and (settings.get("restore_modified_on_repair") is True
+                                                    or args.get("restore_modified") == args["preview_id"])
+        outcome = conda_engine.apply(plan) if plan.get("backend") == "conda" else engine.apply(plan, restore_modified=restore)
         if outcome["status"] == "succeeded":
+            # Activation and its validation are committed. A cleanup problem
+            # must never turn a successful update into a failed installation.
+            if plan["operation"] == "update" and not cancelled.is_set():
+                try:
+                    cleanup = environment_usage(plan["installation_root"], kernel_options["registrations"],
+                                                after_update=plan["operation_id"], emit=emit,
+                                                check_cancelled=runner.check_cancelled)
+                    if cleanup:
+                        outcome["cleanup"] = cleanup
+                except Exception as error:
+                    outcome["cleanup_warning"] = str(error)
             outcome["installation"] = installation_info(plan["installation_root"], data=data)
         return outcome
     if action == "recover":

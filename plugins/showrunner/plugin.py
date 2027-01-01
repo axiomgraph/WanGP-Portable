@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import threading
 from pathlib import Path
 
 import gradio as gr
 
-from shared.utils.plugins import WAN2GPPlugin
+from shared.utils.plugins import WAN2GPPlugin, WorkspaceSession
 
 PlugIn_Name = "Showrunner"
 PlugIn_Id = "Showrunner"
@@ -82,7 +83,12 @@ class WanGPHost:
         return " ".join(part for part in (warning, advice) if part)
 
     def production_workspace(self, title: str, folder: Path) -> str:
-        return self._client().ensure_workspace(f"Showrunner - {title}"[:120], folder)
+        return self._client().ensure_workspace(title[:120], folder)
+
+    def recent_generations(self, limit: int = 40) -> list[dict]:
+        """The videos and pictures of the gallery WanGP shows, the latest first: what a shot can take from the video generator."""
+        items = [item for item in self._client().gallery() if item["kind"] in ("video", "image") and os.path.isfile(item["path"])]
+        return sorted(items, key=lambda item: os.path.getmtime(item["path"]), reverse=True)[:limit]
 
     def gallery_media(self, workspace: str, media_id: str) -> str | None:
         """The file of a Gallery media id in a production's workspace, None when its Gallery has no such media."""
@@ -92,8 +98,13 @@ class WanGPHost:
         """The turn of renders made without the showrunner: after the showrunners at work in other productions, in order with them, never beside Deepy's model."""
         return self._client().turn(cancelled)
 
-    def run_director(self, prompt: str, *, session_dir: Path, workspace: str, title: str, instructions: str = ""):
-        return self._client().run(prompt, session_dir=session_dir, workspace=workspace, title=title[:120], instructions=instructions)
+    def run_director(self, prompt: str, *, session_dir: Path, workspace: str, title: str, required_models, instructions: str = ""):
+        return self._client().run(prompt, session_dir=session_dir, workspace=workspace, title=title[:120], instructions=instructions,
+                                  documents=session_dir.parent / "documents", required_models=required_models, chat_events=True)
+
+    def forget_director_session(self, session_dir: Path, keep_in: Path) -> None:
+        """The showrunner's next task starts a new conversation: Deepy lets go of the old one, which moves to keep_in."""
+        self._client().forget_session(session_dir, keep_in)
 
     def release_gpu(self) -> bool:
         """Free the VRAM after the director paused: WanGP's loaded models and Deepy's model leave the GPU (Deepy's conversation stays), as the
@@ -138,22 +149,28 @@ class WanGPHost:
         return [(word["word"], word["start"], word["end"]) for segment in payload["segments"] for word in segment.get("words", []) if word["start"] is not None and word["end"] is not None]
 
     def submit_generation(self, settings: dict, workspace: str, on_progress=None):
+        from shared.deepy.model_downloads import template_models
+        required = template_models(settings["template"]) if settings.get("template") else {settings["model_type"]}
+        session = self._client().web_session(workspace, required_models=required)
+        return session.submit_task(self.expand_template(settings, session), callbacks=_Progress(on_progress))
+
+    def expand_template(self, settings: dict, session=None) -> dict:
         """settings may name a Deepy template ("task/name"), as the shots' do: they start from its settings, as with wangp_generate (whose
         expansion lives inside the MCP server): the template's example prompts dropped, the shot's keys over it, custom_settings merged."""
-        session = self._client().web_session(workspace)
-        if settings.get("template"):
-            from shared.mcp.server import _deepy_template_settings
-            task, _, name = settings["template"].partition("/")
-            base = {key: value for key, value in _deepy_template_settings(session, task, name.strip() or "default")["settings"].items() if key not in ("prompt", "alt_prompt")}
-            merged = {**base, **{key: value for key, value in settings.items() if key != "template"}}
-            if isinstance(base.get("custom_settings"), dict) and isinstance(settings.get("custom_settings"), dict):
-                merged["custom_settings"] = {**base["custom_settings"], **settings["custom_settings"]}
-            settings = merged
-        return session.submit_task(settings, callbacks=_Progress(on_progress))
+        if not settings.get("template"):
+            return settings
+        from shared.mcp.server import _deepy_template_settings
+        task, _, name = settings["template"].partition("/")
+        base = {key: value for key, value in _deepy_template_settings(session or self._client().web_session(), task, name.strip() or "default")["settings"].items() if key not in ("prompt", "alt_prompt")}
+        merged = {**base, **{key: value for key, value in settings.items() if key != "template"}}
+        if isinstance(base.get("custom_settings"), dict) and isinstance(settings.get("custom_settings"), dict):
+            merged["custom_settings"] = {**base["custom_settings"], **settings["custom_settings"]}
+        return merged
 
     def prompt_guide(self, model_type: str) -> str:
         """How a model's prompts are written, for an agent (its sections, how it names references): its agent prompt help, "" when it has none."""
-        return (self.plugin.get_model_def(model_type) or {}).get("deepy_prompt_infos") or ""
+        model_def = self.plugin.get_model_def(model_type) or {}
+        return model_def.get("deepy_prompt_infos", model_def.get("prompt_infos", "")) or ""
 
     def mockup_task(self, model_type: str, part: dict) -> dict:
         """How a model films one staged part of a 3D screenplay (a model declaring mockup_guide): its prompt, the order of its reference pictures and voices, its input modes."""
@@ -218,17 +235,24 @@ class WanGPHost:
                 preset = tool_settings.clone_tool_preset(task, variant)  # the model type of every template: speech models differ in how they take cues
                 video = preset if task in (*MOVING_TASKS, *EDIT_TASKS) else {}
                 model_def = (self.plugin.get_model_def(preset["model_type"]) or {}) if video or task == "edit_image" else {}  # an image editor may declare its trained swap sentences
-                if task in EDIT_TASKS and not model_def.get("video_edit"):  # a remake's shots take painted frames and pins: only a model made for that (Viggle Remake) is offered
+                if task in EDIT_TASKS and not model_def.get("video_edit"):  # a remake's shots take painted frames and pins: only a model made for that is offered
                     continue
                 if task == STAGED_TASK and not model_def.get("mockup_guide"):  # a staged shot is filmed from its mock-up clip: only a model that follows one
                     continue
                 refs = str((preset if task in (*MOVING_TASKS, *EDIT_TASKS, "edit_image") else {}).get("video_prompt_type") or "")  # image edits take the cast's pictures too
+                edit = model_def.get("video_edit")
+                edit_prompt = self.plugin.get_model_handler(preset["model_type"]).video_edit_prompt(edit) if edit and edit.get("window_prompt") else None
+                spoken = None
+                if model_def.get("spoken_line_prompt"):
+                    model_type = preset["model_type"]
+                    spoken = self.plugin.get_model_handler(model_type).spoken_line_prompt(self.plugin.get_base_model_type(model_type), video)
                 catalog.append({"task": task, "category": tool_settings.TOOL_DISPLAY_NAMES[task], "name": variant, "label": label, "default": variant == default,
                                 "model_type": preset.get("model_type"), "refs": "I" in refs, "audio": "A" in str(video.get("audio_prompt_type") or ""),
-                                "video_edit": model_def.get("video_edit"), "needs_mask": task in EDIT_TASKS and "A" in refs,  # what a remake must prepare for it
+                                "video_edit": edit, "edit_prompt": edit_prompt, "needs_mask": task in EDIT_TASKS and "A" in refs,  # what a remake must prepare for it
                                 "pixels": resolutions.resolution_budget(model_def)["default"] if task in EDIT_TASKS else None,
                                 "soundtrack": soundtrack_choice(model_def),  # "" when its model cannot follow an audio_guide kept as the soundtrack
-                                "spoken_line": model_def.get("spoken_line_prompt"),  # how its model takes a line to voice, written in its prompt
+                                "spoken_line": spoken,  # how its model takes a line to voice, written in its prompt
+                                "frame_painter": task == "edit_image" and variant == model_def.get("frame_painter_template"),
                                 "swap_prompt": model_def.get("character_swap_prompt"),  # the sentences its model was trained on to replace people, filled by the frame painter
                                 "mockup_guide": model_def.get("mockup_guide"),  # what one mock-up clip may hold for its model: frames and their grid, pictures, voices
                                 "sized_by_ref": "K" in refs,  # its output takes the first reference's size, not the production's format
@@ -264,6 +288,10 @@ class WanGPHost:
         """The size a template's model makes of a resolution: fitted to its grid, as generation does."""
         from shared import resolutions
         return resolutions.align_resolution_value(resolution, (self.plugin.get_model_def(entry["model_type"]) or {}).get("vae_block_size", 16))
+
+    def card_buttons(self) -> list[dict]:
+        """The buttons other plugins add to the cast cards."""
+        return list(self.plugin.card_buttons.values())
 
     def settings(self) -> dict:
         """Showrunner's own settings (its Settings screen), for every production."""
@@ -308,6 +336,8 @@ class WanGPHost:
 
 
 class ShowrunnerPlugin(WAN2GPPlugin):
+    deepy_workspace_icon = "🎬"
+
     def __init__(self):
         super().__init__()
         self.name = PlugIn_Name
@@ -315,19 +345,67 @@ class ShowrunnerPlugin(WAN2GPPlugin):
         self.description = "Productions directed by Deepy: music videos, films, ads and stories, defined and reviewed shot by shot."
         self._showrunner = None
         self._lock = threading.Lock()
+        self.card_buttons = {}  # other plugins' buttons on the cast cards, by plugin and label (plugin_api.py)
 
     def setup_ui(self):
+        self.register_workspace_provider(self.owns_workspace, self.prepare_workspace_delete, legacy_title=self.legacy_workspace_title,
+                                         history_sessions=self.history_sessions)
         self.request_global("server_config")
         self.request_global("args")
         self.request_global("get_model_def")  # which templates can follow a soundtrack
-        for name in ("get_model_handler", "get_base_model_type"):  # the prompt a model films a staged shot from
+        for name in ("get_model_handler", "get_base_model_type"):  # model-specific prompts for a shot, including dialogue and staging
             self.request_global(name)
         for name in ("is_generation_in_progress", "release_model", "release_extension_offloadobjs"):  # pausing the director frees the GPU
             self.request_global(name)
+        self.request_global("load_settings_from_file")  # a shot sent to the video generator
+        for name in ("state", "main_tabs", "refresh_form_trigger", "model_choice_target"):
+            self.request_component(name)
+        self.add_custom_js(GENERATOR_BRIDGE)
         self.add_tab(tab_id=PlugIn_Id, label=PlugIn_Name, component_constructor=self.create_ui)
         self.register_web_app(WEB_PATH, self.create_web_app)
         from .toolbox import ShowrunnerToolbox
         ShowrunnerToolbox(_LazyShowrunner(self)).register(self)
+
+    def owns_workspace(self, folder):
+        if folder.name != "media":
+            return False
+        root = self._showrunner.store.root if self._showrunner else Path(self.config()["productions_root"]).expanduser()
+        return folder.parent.parent == root.resolve()
+
+    @staticmethod
+    def history_sessions(folders):
+        from .store import DOCUMENT, SESSION
+        for folder in folders:
+            production = folder.parent
+            if (production / DOCUMENT).is_file():
+                yield WorkspaceSession(folder, production / SESSION, f"#/p/{production.name}", documents=production / "documents")
+
+    @staticmethod
+    def legacy_workspace_title(folder, name):
+        from .store import DOCUMENT
+        if not name.startswith("Showrunner - "):
+            return
+        try:
+            title = json.loads((folder.parent / DOCUMENT).read_text(encoding="utf-8"))["title"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        if not isinstance(title, str):
+            return
+        original = f"Showrunner - {title}"[:120].strip()
+        if name == original or re.fullmatch(re.escape(original[:112]) + r" \(\d+\)", name):
+            return title[:120].strip()
+
+    def prepare_workspace_delete(self, folder):
+        from .store import DOCUMENT
+        production = folder.parent
+        if not (production / DOCUMENT).is_file():
+            return "The Showrunner production is already gone. Only the workspace will be removed.", [], None
+        target = self.showrunner.store.get(production.name)
+        if target.folder.resolve() != production:
+            raise ValueError("The Showrunner production folder has changed.")
+        title = target.snapshot()["title"]
+        warning = f'The Showrunner production “{title}”, including its Deepy chat, versions, exports and media, will also move to the trash.'
+        return warning, [target.id, production.stat().st_ctime_ns], lambda: self.showrunner.trash_workspace(target.id)
 
     def settings_folder(self) -> Path:
         """The plugin's configuration lives in WanGP's settings folder."""
@@ -358,6 +436,10 @@ class ShowrunnerPlugin(WAN2GPPlugin):
                 self._showrunner = Showrunner(ProductionStore(root), WanGPHost(self))
             return self._showrunner
 
+    def plugin_api(self, plugin):
+        from .plugin_api import ShowrunnerAPI
+        return ShowrunnerAPI(self, plugin)
+
     def create_web_app(self):
         from .api import create_app
         return create_app(self.showrunner)
@@ -368,6 +450,33 @@ class ShowrunnerPlugin(WAN2GPPlugin):
   <iframe data-src=".{WEB_PATH}/?embedded=1" title="Showrunner" allow="fullscreen; clipboard-write" style="width:100%;height:calc(100vh - 150px);min-height:640px;border:0;background:#0b0d12"></iframe>
 </div>
 """, padding=False)
+        # A shot sent to the video generator: the page names its settings file (GENERATOR_BRIDGE), the generator's form loads it as from a settings file.
+        path = gr.Textbox(visible=False, elem_id="showrunner_generator_path")
+        load = gr.Button(visible=False, elem_id="showrunner_generator_load")
+        load.click(fn=self.to_generator, inputs=[self.state, path], outputs=[self.refresh_form_trigger, self.model_choice_target], show_progress="hidden").then(
+            fn=self.goto_media_tab, inputs=[self.state], outputs=[self.main_tabs])
+
+    def to_generator(self, state, path):
+        """Load a shot's settings file, written by the Showrunner page's Open in the Video Generator, into the generator's form (its model chosen)."""
+        path = Path(str(path or "")).resolve()
+        if path.suffix != ".json" or path.parent.name != "generator" or not path.is_relative_to(self.showrunner.store.root.resolve()) or not path.is_file():
+            raise gr.Error("This is not a shot's settings file of Showrunner.")
+        return self.load_settings_from_file(state, str(path))[:2]
+
+
+# In WanGP's page: the Showrunner tab's message "open this shot's settings in the video generator" sets the hidden path and presses the hidden button.
+GENERATOR_BRIDGE = r"""
+window.addEventListener("message", event => {
+  if (event.origin !== location.origin || event.data?.wangpShowrunner !== "generator" || typeof event.data.path !== "string") return;
+  const root = window.gradioApp ? window.gradioApp() : document;
+  const input = root.querySelector("#showrunner_generator_path textarea, #showrunner_generator_path input");
+  const button = root.querySelector("#showrunner_generator_load button, button#showrunner_generator_load, #showrunner_generator_load");
+  if (!input || !button) return;
+  input.value = event.data.path;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  setTimeout(() => button.click(), 50);
+});
+"""
 
 
 class _LazyShowrunner:

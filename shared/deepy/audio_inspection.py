@@ -7,9 +7,9 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-import ffmpeg
 import numpy as np
 
+from shared import media_process
 from shared.deepy.video_tools import _get_ffmpeg_path
 
 
@@ -24,7 +24,7 @@ def inspect_audio(path, *, audio_track_no=1, start_time=0.0, duration=None, sile
     if not -120 <= silence_db <= 0 or min_silence <= 0 or not 0 < preview_seconds <= 30 or window_s is not None and not 0.1 <= window_s <= 600:
         raise ValueError("silence_db must be -120..0, min_silence positive, preview_seconds in (0, 30] and window_s in [0.1, 600].")
     binary = _get_ffmpeg_path()
-    probe = ffmpeg.probe(str(path))
+    probe = media_process.probe(str(path))
     streams = [stream for stream in probe.get("streams", []) if stream.get("codec_type") == "audio"]
     if not 1 <= audio_track_no <= len(streams):
         raise ValueError(f"audio_track_no must select an available 1-based audio stream (found {len(streams)}).")
@@ -63,7 +63,7 @@ def inspect_audio(path, *, audio_track_no=1, start_time=0.0, duration=None, sile
     # Trim before metering: an output -t alone can let the filter inspect later frames.
     filters = ([f"atrim=end_sample={round(duration * rate)}"] if duration is not None else []) + [f"ebur128=peak=true:framelog={'info' if window_s is not None else 'verbose'}"]  # info logs the 100 ms frames
     with tempfile.TemporaryFile() as log:
-        process = subprocess.Popen(command + ["-af", ",".join(filters), "-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log)
+        process = media_process.popen(command + ["-af", ",".join(filters), "-f", "f32le", "-acodec", "pcm_f32le", "pipe:1"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log)
         try:
             while data := process.stdout.read(window * channels * 4):
                 samples = np.frombuffer(data, dtype="<f4").reshape(-1, channels).astype(np.float64)
@@ -124,7 +124,7 @@ def inspect_audio(path, *, audio_track_no=1, start_time=0.0, duration=None, sile
         preview = command.copy()
         if duration is not None:
             preview = preview[:-2]
-        completed = subprocess.run(preview + ["-t", str(seconds), "-ac", "2", "-ar", "24000", "-c:a", "pcm_s16le", "-y", str(preview_path)], stdin=subprocess.DEVNULL, capture_output=True)
+        completed = media_process.run(preview + ["-t", str(seconds), "-ac", "2", "-ar", "24000", "-c:a", "pcm_s16le", "-y", str(preview_path)], stdin=subprocess.DEVNULL, capture_output=True)
         if completed.returncode:
             Path(preview_path).unlink(missing_ok=True)
             raise ValueError(completed.stderr.decode(errors="replace")[-1500:])
@@ -162,7 +162,7 @@ def music_beats(path, *, audio_track_no=1, start_time=0.0, duration=None):
     limit = MAX_BEAT_SECONDS + 1 if duration is None else min(duration, MAX_BEAT_SECONDS + 1)
     command = [_get_ffmpeg_path(), "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", str(start_time), "-i", str(path), "-t", str(limit),
                "-map", f"0:a:{audio_track_no - 1}", "-vn", "-ac", "1", "-ar", str(BEAT_RATE), "-f", "f32le", "pipe:1"]
-    completed = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True)
+    completed = media_process.run(command, stdin=subprocess.DEVNULL, capture_output=True)
     if completed.returncode:
         raise ValueError(f"Audio decoding failed: {completed.stderr.decode(errors='replace')[-1500:]}")
     samples, fps = np.frombuffer(completed.stdout, dtype="<f4"), BEAT_RATE / BEAT_HOP
@@ -253,10 +253,15 @@ def speech_intervals(path, *, start_time=0.0, duration=None, isolated=None, marg
     -60 dBFS) is treated as isolated. Energy below -55 dBFS never counts."""
     command = [_get_ffmpeg_path(), "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", str(start_time), "-i", str(path), *(["-t", str(duration)] if duration else []),
                "-vn", "-af", "highpass=f=200,lowpass=f=4000", "-ac", "1", "-ar", str(SPEECH_RATE), "-f", "f32le", "pipe:1"]
-    completed = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True)
+    completed = media_process.run(command, stdin=subprocess.DEVNULL, capture_output=True)
     if completed.returncode:
         raise ValueError(f"Audio decoding failed: {completed.stderr.decode(errors='replace')[-1500:]}")
     samples = np.frombuffer(completed.stdout, dtype="<f4")
+    return speech_spans(samples, isolated=isolated, margin_db=margin_db, min_speech=min_speech, min_gap=min_gap)
+
+
+def speech_spans(samples, *, isolated=None, margin_db=9.0, min_speech=0.06, min_gap=0.15):
+    """Speech intervals in mono speech-band samples at SPEECH_RATE."""
     frames = samples[: len(samples) // SPEECH_FRAME * SPEECH_FRAME].reshape(-1, SPEECH_FRAME).astype(np.float64)
     if not len(frames):
         return []
@@ -280,26 +285,54 @@ def speech_intervals(path, *, start_time=0.0, duration=None, isolated=None, marg
     return [(round(float(start), 3), round(float(end), 3)) for start, end in spans if end - start >= min_speech]
 
 
+def has_voice(samples):
+    """Whether a recording (mono, at SPEECH_RATE) holds a voice, however quiet: sound that rises and falls as speech does, or, in a short
+    recording without a pause, a clear pitch. A microphone that is off, a steady noise, a hum or a few clicks do not count, nor does the
+    noise of a microphone that wakes up during the recording: its silent start is left out."""
+    from scipy.signal import butter, sosfilt
+
+    frames = samples[: len(samples) // SPEECH_FRAME * SPEECH_FRAME].reshape(-1, SPEECH_FRAME)
+    live = frames[np.abs(frames).max(axis=1) >= 1e-4].reshape(-1)
+    if len(live) < SPEECH_RATE // 10:
+        return False
+    band = sosfilt(butter(2, (200, 4000), btype="bandpass", fs=SPEECH_RATE, output="sos"), live / np.abs(live).max())
+    if speech_spans(band, isolated=False):
+        return True
+    size = 1024
+    windows = live[: len(live) // size * size].reshape(-1, size).astype(np.float64)
+    return len(windows) > 0 and float((_pitch(windows)[1] > 0.6).mean()) >= 0.3
+
+
+def _pitch(windows):
+    """The strongest period of each window, in samples, and its clarity (0 to 1)."""
+    size = windows.shape[1]
+    windows = windows - windows.mean(axis=1, keepdims=True)
+    spectrum = np.fft.rfft(windows, 2 * size)
+    correlation = np.fft.irfft(spectrum * np.conj(spectrum), 2 * size)[:, :size]
+    low, high = SPEECH_RATE // 1000, SPEECH_RATE // 70
+    lags = low + np.argmax(correlation[:, low:high], axis=1)
+    return lags, correlation[np.arange(len(lags)), lags] / (correlation[:, 0] + 1e-12)
+
+
 def voice_pitch(path, *, start_time=0.0, duration=None):
     """Median fundamental frequency (Hz) of an isolated voice (a vocal stem or speech), from the autocorrelation of its clearly
     voiced 64 ms frames between 70 and 1000 Hz, or None without enough voiced frames: female voices mostly sit above about 165 Hz,
     male ones below. Meaningless on a full mix, whose instruments dominate the autocorrelation."""
     command = [_get_ffmpeg_path(), "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", str(start_time), "-i", str(path), *(["-t", str(duration)] if duration else []),
                "-vn", "-af", "lowpass=f=1200", "-ac", "1", "-ar", str(SPEECH_RATE), "-f", "f32le", "pipe:1"]
-    completed = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True)
+    completed = media_process.run(command, stdin=subprocess.DEVNULL, capture_output=True)
     if completed.returncode:
         raise ValueError(f"Audio decoding failed: {completed.stderr.decode(errors='replace')[-1500:]}")
+    return median_pitch(np.frombuffer(completed.stdout, dtype="<f4"))
+
+
+def median_pitch(samples):
+    """Median pitch of mono low-pass filtered voice samples at SPEECH_RATE."""
     size = 1024
-    samples = np.frombuffer(completed.stdout, dtype="<f4")
     frames = samples[: len(samples) // size * size].reshape(-1, size).astype(np.float64)
     loud = frames[10 * np.log10(np.square(frames).mean(axis=1) + 1e-12) > -40]
     if len(loud) < 10:
         return None
-    loud = loud - loud.mean(axis=1, keepdims=True)
-    spectrum = np.fft.rfft(loud, 2 * size)
-    correlation = np.fft.irfft(spectrum * np.conj(spectrum), 2 * size)[:, :size]
-    low, high = SPEECH_RATE // 1000, SPEECH_RATE // 70
-    lags = low + np.argmax(correlation[:, low:high], axis=1)
-    clarity = correlation[np.arange(len(lags)), lags] / (correlation[:, 0] + 1e-12)
+    lags, clarity = _pitch(loud)
     voiced = lags[clarity > 0.6]
     return None if len(voiced) < 10 else round(float(np.median(SPEECH_RATE / voiced)), 1)

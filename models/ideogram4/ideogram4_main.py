@@ -17,6 +17,7 @@ import numpy as np
 from PIL import Image
 
 from models.flux.modules.autoencoder_flux2 import AutoencoderKLFlux2, AutoEncoderParamsFlux2
+from models.moss_image.vae import MOSSFETVAE
 from . import captions
 from .constants import IMAGE_POSITION_OFFSET, INPUT_IMAGE_LATENT_INDICATOR, LLM_TOKEN_INDICATOR, OUTPUT_IMAGE_INDICATOR, QWEN3_VL_ACTIVATION_LAYERS, SEQUENCE_PADDING_INDICATOR
 from .latent_norm import get_latent_norm
@@ -174,6 +175,9 @@ def _load_autoencoder(filename: str, dtype: torch.dtype) -> AutoencoderKLFlux2:
         autoencoder = AutoencoderKLFlux2(AutoEncoderParamsFlux2())
     offload.load_model_data(autoencoder, filename, writable_tensors=False, default_dtype=None)
     autoencoder.eval().requires_grad_(False)
+    # BF16 whatever the transformer dtype: MMGP would give this FP32 file the FP16 of GPUs without BF16, and FP16 convolutions return NaN on a
+    # GeForce GTX 16 (black edits and outputs, as in issue 2637). Turing RTX cards run BF16 convolutions on their FP16 tensor cores (shared.kernels.scaled_fp16).
+    autoencoder._convertWeightsFloatTo = autoencoder._model_dtype = torch.bfloat16
     return autoencoder
 
 
@@ -351,17 +355,25 @@ class Ideogram4WanPipeline:
         stacked.mul_(attention_mask.to(device=stacked.device, dtype=stacked.dtype).unsqueeze(-1))
         return stacked
 
-    def _decode_image(self, z: torch.Tensor, grid_h: int, grid_w: int) -> torch.Tensor:
+    def _decode_image(self, z: torch.Tensor, grid_h: int, grid_w: int, tile_size=0, *, pixels=False, rounded=False) -> torch.Tensor:
         z = self._unpack_vae_latents(z, grid_h, grid_w)
+        if isinstance(self.autoencoder, MOSSFETVAE):
+            # Ideogram already applied its own channel permutation, scale and shift.
+            with torch.autocast(z.device.type, dtype=torch.bfloat16):
+                if pixels:
+                    return self.autoencoder.decode_pixels(z, tile_size, rounded=rounded)
+                return self.autoencoder.decode(z, tile_size).float().clamp_(-1, 1)  # PiD needs device floats
         vae_dtype = next(self.autoencoder.decoder.parameters()).dtype
         with vae_decoding_progress(1, self.autoencoder.decoder):
             return self.autoencoder.decoder(z.to(vae_dtype)).float().clamp(-1.0, 1.0)
 
-    def _decode(self, z: torch.Tensor, grid_h: int, grid_w: int, snapback_reference: Image.Image | None = None) -> torch.Tensor:
-        images = self._decode_image(z, grid_h, grid_w).cpu()
+    def _decode(self, z: torch.Tensor, grid_h: int, grid_w: int, snapback_reference: Image.Image | None = None, tile_size=0) -> torch.Tensor:
+        images = self._decode_image(z, grid_h, grid_w, tile_size, pixels=True, rounded=snapback_reference is not None).cpu()
         if snapback_reference is not None:  # the official pipeline's rounding to bytes, the unchanged pixels taken from the reference
             reference = np.asarray(snapback_reference.convert("RGB"))
-            pixels = images.add(1.0).mul_(127.5).round_().to(torch.uint8).permute(0, 2, 3, 1).numpy()
+            if images.dtype != torch.uint8:
+                images = images.add(1.0).mul_(127.5).round_().to(torch.uint8)
+            pixels = images.permute(0, 2, 3, 1).numpy()
             images = torch.from_numpy(np.stack([diff_snapback(image, reference) for image in pixels])).permute(0, 3, 1, 2).float().div_(127.5).sub_(1.0)
         return images.transpose(0, 1)
 
@@ -418,6 +430,7 @@ class Ideogram4WanPipeline:
         set_header_text=None,
         reference_images: list[Image.Image] | None = None,
         snapback: bool = False,
+        tile_size: int = 0,
     ) -> torch.Tensor | None:
         """reference_images (Ideogram 4.6): the images an edit reads, image 1 first. snapback: the pixels the edit did not change are
         taken from image 1 when the output has its size."""
@@ -564,7 +577,7 @@ class Ideogram4WanPipeline:
             return None
         if vae_upsampler is None:
             snapback_reference = reference_images[0] if snapback and reference_images and reference_images[0].size == (width, height) else None
-            return self._decode(z, grid_h=grid_h, grid_w=grid_w, snapback_reference=snapback_reference)
+            return self._decode(z, grid_h=grid_h, grid_w=grid_w, snapback_reference=snapback_reference, tile_size=tile_size)
 
         def _vae_upsampler_progress(_phase, current_step=None, total_steps=None):
             if callable(set_progress_status):
@@ -577,7 +590,7 @@ class Ideogram4WanPipeline:
                     set_progress_status(f"{progress_label} in Progress ({step_no}/{total_steps})")
 
         _vae_upsampler_progress(None)
-        lq_image_ref = [self._decode_image(z, grid_h=grid_h, grid_w=grid_w)]
+        lq_image_ref = [self._decode_image(z, grid_h=grid_h, grid_w=grid_w, tile_size=tile_size)]
         lq_latent_ref = [self._pack_vae_upsampler_lq_latent(z, grid_h, grid_w)]
         image = vae_upsampler.decode_inputs(
             lq_image_ref,
@@ -623,7 +636,6 @@ class model_factory:
         text_encoder_folder = model_def.get("text_encoder_folder", "Qwen3-VL-8B-Instruct")
         tokenizer_path = os.path.dirname(fl.locate_file(os.path.join(text_encoder_folder, "tokenizer_config.json")))
         text_config_path = fl.locate_file(os.path.join(text_encoder_folder, "config.json"))
-        vae_filename = fl.locate_file("flux2_vae.safetensors")
 
         self.reference_images = model_def.get("ref_in_channels") is not None  # Ideogram 4.6: edits from reference images, CFG free
         self.conditional_transformer = _load_transformer(model_filename[0], dtype, model_def.get("ref_in_channels"))
@@ -640,7 +652,10 @@ class model_factory:
                 save_quantized_model(self.unconditional_transformer, model_type, model_filename[1], dtype, None, submodel_no=2)
         self.text_encoder = _load_text_encoder(text_encoder_filename, text_config_path, dtype)
         self.tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, extra_special_tokens={})
-        self.autoencoder = _load_autoencoder(vae_filename, VAE_dtype)
+        if model_def.get("mossfet"):
+            self.vae = self.autoencoder = MOSSFETVAE.from_flux2(model_def)
+        else:
+            self.autoencoder = _load_autoencoder(fl.locate_file("flux2_vae.safetensors"), VAE_dtype)
         self.pipeline = Ideogram4WanPipeline(
             self.conditional_transformer,
             self.unconditional_transformer,
@@ -675,6 +690,7 @@ class model_factory:
         set_header_text=None,
         callback=None,
         input_ref_images=None,
+        VAE_tile_size=None,
         **kwargs,
     ):
         preset = PRESETS.get(model_mode)
@@ -718,6 +734,7 @@ class model_factory:
             set_header_text=set_header_text,
             reference_images=input_ref_images if self.reference_images else None,
             snapback=snapback,
+            tile_size=VAE_tile_size[1] if VAE_tile_size is not None else 0,
         )
 
     @property

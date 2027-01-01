@@ -20,11 +20,13 @@ returns an object read with the fields below (every one optional). An upsampler 
     carries_cache(value)                  True: the upsampler is called with return_continue_cache=True and what it returns beside the
                                           frames is handed to the next chunk as continue_cache
     release_continue_cache()              called once the last chunk is done, or the video stopped
+    open_chunk_session()                  optional per-video resources. activate() scopes each driver call, close() ends the video
 
 Every chunk also receives frame_offset, the place of its first frame in the video."""
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -145,7 +147,14 @@ def chunk_output_write_range(rules, returned_frame_count: int, *, source_write_s
 def crossfade_video_overlap(previous_tail: torch.Tensor, current_head: torch.Tensor) -> torch.Tensor:
     overlap_frames = int(previous_tail.shape[1])
     weights = torch.linspace(0.0, torch.pi, overlap_frames, device=previous_tail.device, dtype=torch.float32).cos_().mul_(-0.5).add_(0.5).view(1, overlap_frames, 1, 1)
-    return torch.lerp(previous_tail.float(), current_head.float(), weights).round_().to(current_head.dtype)
+    # Keep FP32 scratch bounded at high resolution, including signed float inputs from generation.
+    output = torch.empty_like(current_head)
+    rows = max(1, (4 * 1024 * 1024) // max(1, current_head.shape[0] * overlap_frames * current_head.shape[-1]))
+    for top in range(0, current_head.shape[-2], rows):
+        band = slice(top, top + rows)
+        blended = torch.lerp(previous_tail[..., band, :].float(), current_head[..., band, :].float(), weights)
+        output[..., band, :].copy_(blended if current_head.is_floating_point() else blended.round_())
+    return output
 
 
 class JoinedChunk(NamedTuple):
@@ -188,6 +197,9 @@ def chunk_shape(rules, value, frames_count: int, own_chunk_frames) -> tuple[int,
     caller chooses (own_chunk_frames())."""
     window = getattr(rules, "get_chunk_frames", None)
     chunk_frames = int(window(frames_count)) if callable(window) else int(own_chunk_frames())
+    limit = getattr(rules, "max_chunk_frames", 0)
+    if limit > 0:
+        chunk_frames = min(chunk_frames, limit)
     return chunk_frames, overlap_frames(rules, chunk_frames, value)
 
 
@@ -214,11 +226,12 @@ def works_frame_by_frame(rules, value) -> bool:
 
 def whole_video_reasons(temporal_upsampling="", spatial_upsampling=""):
     """Why a video cannot go through these upsamplers a chunk at a time; empty when it can."""
+    from .temporal_upsamplers import joint_spatial_value
     reasons = []
     temporal = chunk_rules(temporal_upsampling, temporal=True) if temporal_upsampling else None
     if temporal_upsampling and temporal is None:
         reasons.append("the Temporal Upsampling method takes a video in one piece")
-    if spatial_upsampling:
+    if spatial_upsampling and not joint_spatial_value(temporal_upsampling, spatial_upsampling):
         spatial = chunk_rules(spatial_upsampling)
         if spatial is None:
             reasons.append("the Spatial Upsampling method takes a video in one piece")
@@ -272,12 +285,13 @@ class ProcessedVideo(FrameChunks):
     max_frames: the most source frames a chunk may hold (0: as many as CHUNK_BYTES allows).
     frames: the output frames given so far. aborted: a run stopped the video before its end."""
 
-    def __init__(self, read_frames, frames_count, width, height, temporal=None, spatial=None, per_frame=None, progress=None, max_frames=0):
+    def __init__(self, read_frames, frames_count, width, height, temporal=None, spatial=None, per_frame=None, progress=None, max_frames=0, *, joint_spatial=""):
         self.read, self.frames_count, self.per_frame, self.progress = read_frames, int(frames_count), per_frame, progress
         self.driver, self.follower = (temporal, spatial) if temporal is not None else (spatial, None)  # the upsampler setting the chunks, the one after it
         self.value = None if self.driver is None else self.driver[0]
         self.rules = None if self.driver is None else chunk_rules(self.value, temporal=temporal is not None)
-        frames_growth, pixels_growth = growth("" if temporal is None else temporal[0], "" if spatial is None else spatial[0])
+        # A joint temporal driver already renders the larger frames. Budget their full size without a follower.
+        frames_growth, pixels_growth = growth("" if temporal is None else temporal[0], joint_spatial if spatial is None else spatial[0])
         self.plans = chunk_plans(self.rules, self.value, self.frames_count, width * height * 3 * frames_growth * pixels_growth, max_frames)
         self.frames, self.aborted = 0, False
 
@@ -301,6 +315,8 @@ class ProcessedVideo(FrameChunks):
         self.frames, self.aborted = 0, False
         rules, plans, minimum, return_cache = self.rules, self.plans, int(getattr(self.rules, "minimum_requested_frames", 1)), carries_cache(self.rules, self.value)
         cache = left = None  # left: the output frames a chunk leaves to the next one, which shares their source frames
+        open_session = getattr(rules, "open_chunk_session", None)
+        session = open_session() if callable(open_session) else None
         try:
             for no, plan in enumerate(plans):
                 if self.progress is not None:
@@ -313,7 +329,9 @@ class ProcessedVideo(FrameChunks):
                 frames, last = frames.permute(3, 0, 1, 2), read < plan.requested_frames or no + 1 == len(plans)
                 pieces = [frames]
                 if self.driver is not None:
-                    frames, cache = self.driver[1](frames, plan.control_start_frame, cache, return_cache)
+                    # The caller may interleave videos between yields.
+                    with session.activate() if session is not None else nullcontext():
+                        frames, cache = self.driver[1](frames, plan.control_start_frame, cache, return_cache)
                     if frames is None:
                         self.aborted = True
                         return
@@ -323,6 +341,8 @@ class ProcessedVideo(FrameChunks):
                 if last or not given:
                     return
         finally:
+            if session is not None:
+                session.close()
             release = getattr(rules, "release_continue_cache", None)
             if callable(release):
                 release()

@@ -33,14 +33,14 @@ from shared.prompt_enhancer.config import (
 from shared.remote_llm.config import ENGINE_QWEN38_27B, ENGINE_QWEN4_35B_A3B, LLM_CONFIG_KEY, QWEN4_35B_A3B_VISIBLE, local_enhancer_id, normalize_llm_config
 
 
-ENGINE_NAMES = {ENGINE_QWEN4_35B_A3B: "Qwen4 35B-A3B VL", ENGINE_QWEN38_27B: "Qwen3.8 VL Uncensored 27B"}
+ENGINE_NAMES = {ENGINE_QWEN4_35B_A3B: "Qwen4 35B-A3B VL", ENGINE_QWEN38_27B: "Qwen3.8 VL 27B"}
 DEEPY_PRIME_Q3_MIN_VRAM_GB = 16
 DEEPY_PRIME_Q4_MIN_VRAM_GB = 24
-QWEN38_QUANTIZATIONS = {"gguf_ptq1": "Bonsai 2.0 Q1", "gguf_ptq1_25": "Bonsai 2.5 Q1", "gguf_q2": "Q2", "gguf_q3": "Q3", "gguf": "Q4"}  # the most compressed first (both Bonsai on one level)
+QWEN38_QUANTIZATIONS = {"gguf_tq1": "Loyal 6GB Q1", "gguf_ptq1": "Bonsai 2.0 Q1", "gguf_ptq1_25": "Bonsai 2.5 Q1", "gguf_q2": "Q2", "gguf_q3": "Q3", "gguf": "Q4"}  # the most compressed first (both Bonsai on one level)
 BONSAI_MIN_GGUF_KERNELS_VERSION = "1.0.22"
 DEEPY_FULL_CONTEXT_TOKENS = 64000  # a production's conversation is long, and below this Deepy keeps condensing it
 DEEPY_FULL_CONTEXT_MIN_VRAM_GB = 10  # below, Bonsai no longer fits in VRAM with this context
-QWEN38_VRAM_GIB = {"gguf_ptq1": 6.3, "gguf_ptq1_25": 6.35, "gguf_q2": 9.8, "gguf_q3": 12.1, "gguf": 15.8}  # each version without its KV cache: the weights the GPU holds, activations and margins
+QWEN38_VRAM_GIB = {"gguf_tq1": 6.2, "gguf_ptq1": 6.3, "gguf_ptq1_25": 6.35, "gguf_q2": 9.8, "gguf_q3": 12.1, "gguf": 15.8}  # each version without its KV cache: the weights the GPU holds, activations and margins
 MTP_WEIGHTS_VRAM_GIB = 0.42
 MTP_KV_VRAM_GIB_PER_TOKEN = 4 / 2**20  # its own BF16 KV cache
 BLOCK_DRAFTER_VRAM_GIB = 3.0  # DSpark, DFlash2 and DSpine at 32K context: weights, their window-capped cache (DSpark's grows 20 KiB per token) and buffers
@@ -91,7 +91,8 @@ def qwen38_recommended_quantization(vram_gb: float | None = None) -> str | None:
 
 FAST_CPU_EXPERTS_MAX_VRAM_GB = 12  # Qwen4 IQ4_XS on simulated 12 / 10 / 8 GB cards, code / chat / reasoning tokens/s: 203 / 190 / 251 against 146 / 150 / 197, 156 / 136 / 180 against 111 / 107 / 145, 110 / 92 / 131 against 84 / 71 / 106
 QWEN4_PRIME_MIN_VRAM_GB = 8  # Deepy Prime on Qwen4-35B-A3B from 8 GB (IQ4_XS, Faster CPU Experts: 110 / 92 / 131 tokens/s); below, Qwen3.8 27B Bonsai where its kernels are installed
-QWEN4_IQ4_XS_MIN_RAM_GB = 32  # below, the IQ4_XS experts beyond the VRAM (up to 16 GB) would crowd the RAM: IQ2_XS's take 9.5 GB
+QWEN4_IQ4_XS_MIN_RAM_GB = 96  # below 16 GB of VRAM: below this RAM, the IQ4_XS experts beyond the VRAM (10 - 14 GB) fall out of the file cache beside the image or video model (simulated 12 GB card, 64 GB PC with 42 GB used by others: IQ4_XS 51 / 9 / 20 tokens/s, IQ2_XS, 3.4 GB of experts in RAM, 112 / 122 / 99)
+QWEN4_IQ4_XS_MIN_RAM_GB_16GB = 48  # from 16 GB of VRAM (about 7 GB of IQ4_XS experts in RAM), and when the VRAM is unknown (AMD)
 QWEN4_QUANTIZATIONS = {"gguf_nvfp4": "NVFP4", "gguf_iq4_xs": "IQ4_XS", "gguf_iq2_xs": "IQ2_XS"}
 QWEN4_NVFP4_MIN_VRAM_GB = 24  # the NVFP4 experts in VRAM, or nearly, beside the other layers and the runtime (20.5 GB of weights, 23.7 GB used on a 32 GB card)
 
@@ -112,7 +113,8 @@ def qwen4_recommended_quantization(vram_gb: float | None = None, ram_gb: float |
     fp4 = torch.cuda.is_available() and torch.version.hip is None and torch.cuda.get_device_capability()[0] >= 12
     if fp4 and reported_vram_gb >= QWEN4_NVFP4_MIN_VRAM_GB:
         return "gguf_nvfp4"
-    return "gguf_iq2_xs" if reported_vram_gb < QWEN4_NVFP4_MIN_VRAM_GB and (system_ram_gb() if ram_gb is None else ram_gb) < QWEN4_IQ4_XS_MIN_RAM_GB else "gguf_iq4_xs"
+    min_ram_gb = QWEN4_IQ4_XS_MIN_RAM_GB if 0 < reported_vram_gb < 16 else QWEN4_IQ4_XS_MIN_RAM_GB_16GB
+    return "gguf_iq2_xs" if reported_vram_gb < QWEN4_NVFP4_MIN_VRAM_GB and (system_ram_gb() if ram_gb is None else ram_gb) < min_ram_gb else "gguf_iq4_xs"
 
 
 def deepy_prime_hardware_profile(vram_gb: float | None = None, ram_gb: float | None = None) -> tuple[str, str, str, int] | None:

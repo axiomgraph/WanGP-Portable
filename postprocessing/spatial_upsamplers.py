@@ -103,6 +103,7 @@ from shared.utils import offload_registry
 from . import memory as processor_memory
 from . import parameter_ui
 from .model_context import compatible_loaded_model
+from . import selection
 from .processor_status import PROCESSOR_STATUS_DISABLED, PROCESSOR_STATUS_ENABLED, PROCESSOR_STATUS_UNKNOWN, handler_reason_disabled, handler_status, handler_method_in_choices
 
 # Backward compatibility for external plugins written against the old module name.
@@ -131,10 +132,13 @@ MULTIPLIER_SEPARATOR = "*"
 
 spatial_upsampler_handlers = [
     "postprocessing.lanczos.wgp_bridge.LanczosUpsampler",
+    "postprocessing.fsrcnn.wgp_bridge.FSRCNNUpsampler",
     "postprocessing.dlss5.spatial_upsampler.DLSS5SpatialUpsampler",
+    "postprocessing.obssplat.handlers.ObsSplatSpatial",
     "postprocessing.flashvsr.wgp_bridge.FlashVSRBridge",
     "postprocessing.relayvsr.wgp_bridge.RelayVSRBridge",
     "postprocessing.kandinsky_sr.wgp_bridge.ImageSR",
+    "postprocessing.kandinsky_sr.wgp_bridge.ImageSRFlash",
     "postprocessing.unlimited_svg.wgp_bridge.UnlimitedSVGBridge",
     "postprocessing.seedvr2.wgp_bridge.SeedVR2Bridge",
     "postprocessing.pid.wgp_bridge.PiDBridge",
@@ -143,8 +147,10 @@ spatial_upsampler_handlers = [
     "postprocessing.chain_of_zoom.wgp_bridge.ChainOfZoomBridge",
     "postprocessing.ltx2_upsampler.wgp_bridge.LTXVideoUpsamplerBridge",
     "postprocessing.hi3d_refiner.wgp_bridge.Hi3DRefinerBridge",
+    "postprocessing.direct3d_refiner.wgp_bridge.Direct3DRefinerBridge",
     "postprocessing.spatial_upsamplers.WanVaeUpsampler",
     "models.minimax_h3.vae_upsampler.MiniMaxH3VaeUpsampler",
+    "models.minimax_h3.refvsr_bridge.TaoMateRefVSR",
 ]
 _upsampler_handlers: list[Any] = []
 _registered_upsampler_handler_paths: set[str] = set()
@@ -157,6 +163,7 @@ class UpsamplerConfigBinding:
     handler: Any | None
     config_key: str
     controls: list[tuple[str, Any]]
+    tab: Any = None
 
 
 def format_multiplier(scale: float) -> str:
@@ -466,11 +473,15 @@ def download_defs_for_value(spatial_upsampling) -> list[dict[str, Any]]:
     return [] if result is None else result if isinstance(result, list) else [result]
 
 
-def download_for_value(spatial_upsampling, process_files, **kwargs):
+def download_for_value(spatial_upsampling, process_files, *, generation_model_type=None, loaded_model_context=None, **kwargs):
     handler = find_upsampler(spatial_upsampling)
     if handler is None or not hasattr(handler, "download"):
         return False
     kwargs.setdefault("status_text", f"Downloading {_handler_def(handler)['name']} Model Files")
+    # Generation prepares assets before its model loads. Late processing can borrow only the actual loaded model.
+    for key, value in (("generation_model_type", generation_model_type), ("loaded_model_context", loaded_model_context)):
+        if value is not None and key in inspect.signature(handler.download).parameters:
+            kwargs[key] = value
     return handler.download(process_files, spatial_upsampling=spatial_upsampling, **kwargs)
 
 
@@ -785,7 +796,8 @@ def query_postprocessing_method_choices(image_outputs: bool = False, late_postpr
         media = handler_def.get("media", (UPSAMPLER_PROFILE_VIDEO, UPSAMPLER_PROFILE_IMAGE))
         if kind not in media:
             continue
-        choices = [(_method_pos(handler_def, method), str(label or "").casefold(), str(method or ""), _handler_method_label(handler, label, method), method) for label, method in handler_def.get("methods", []) if handler_method_in_choices(handler, method, selected_method=selected_method)]
+        listed = selection.listed(_upsampler_server_config, selection.group(selection.SPATIAL, kind), config_key_for_handler(handler))
+        choices = [(_method_pos(handler_def, method), str(label or "").casefold(), str(method or ""), _handler_method_label(handler, label, method), method) for label, method in handler_def.get("methods", []) if handler_method_in_choices(handler, method, selected_method=selected_method, listed=listed)]
         if UPSAMPLER_PROFILE_VIDEO in media:
             video_post_choices += choices
         else:
@@ -904,8 +916,10 @@ def query_postprocessing_upsampling_choices(include_name: bool = True, enabled_o
             if ("image" if image_outputs else "video") not in media:
                 continue
         multipliers = handler_def.get("multipliers", {})
+        listed = any(selection.listed(_upsampler_server_config, category, config_key_for_handler(handler))
+                     for category in selection.categories(selection.SPATIAL, handler_def))
         for label, method in handler_def.get("methods", []):
-            if not handler_method_in_choices(handler, method, include_hidden=include_hidden):
+            if not handler_method_in_choices(handler, method, include_hidden=include_hidden, listed=listed):
                 continue
             declared_multipliers = tuple(multipliers.get(method, ()))
             for scale in declared_multipliers or (1.0,):
@@ -1055,11 +1069,12 @@ def create_config_ui(gr, server_config: dict[str, Any], *, lock_config: bool = F
     with gr.Tabs():
         for handler in handlers:
             config = write_config_section(server_config, handler, read_config_section(server_config, handler))
-            with gr.Tab(_handler_def(handler)["name"]) as tab:
+            key = config_key_for_handler(handler)
+            with gr.Tab(_handler_def(handler)["name"], id=key) as tab:
                 controls = handler.create_config_ui(gr, config, lock_config=lock_config)
             tab.visible = bool(controls)
             if controls:
-                bindings.append(UpsamplerConfigBinding(handler, config_key_for_handler(handler), list(controls)))
+                bindings.append(UpsamplerConfigBinding(handler, key, list(controls), tab))
     return bindings
 
 

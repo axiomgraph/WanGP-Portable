@@ -63,6 +63,15 @@ class ChatFormat:
         suffix = "<|im_end|>\n<|im_start|>user" + "".join(f"\n<tool_response>\n{content}\n</tool_response>" for content in contents) + "<|im_end|>\n"
         return _encode(tokenizer, suffix + self._generation_prefix(bool(thinking_enabled)))
 
+    def render_tool_then_user(self, tokenizer, contents, names, user_content, thinking_enabled):
+        """Consecutive tool results and a user request have just one generation prefix, at the end."""
+        tools = self.render_tool_turn(tokenizer, contents, thinking_enabled, names)
+        prefix = _encode(tokenizer, self._generation_prefix(bool(thinking_enabled)))
+        user = self.render_user_turn(tokenizer, user_content, thinking_enabled)
+        if not user or not tools or (prefix and tools[-len(prefix):] != prefix):
+            return []  # A format that joins the marker to the previous token needs a full render.
+        return tools[:len(tools) - len(prefix)] + user
+
     def render_assistant_text(self, tokenizer, assistant_content: str, thinking_enabled: bool, prompt_open: bool) -> list[int]:
         """An assistant turn written by the runtime: after the generation prefix (prompt_open) or as a whole turn."""
         assistant_content = str(assistant_content or "").strip()
@@ -367,6 +376,18 @@ class Qwen4Format(ChatFormat):
     template), <think> opened with no newline after it, an empty <think></think> for a turn without reasoning (history included), and each tool result in a tool turn
     of its own, without <tool_response>."""
     name = "qwen4"
+
+    def render_messages(self, tokenizer, messages, tools, add_generation_prompt, thinking_enabled):
+        # Its template writes <think> + reasoning_content + </think> before every assistant content: a turn kept with its reasoning as a leading <think> block of the
+        # content (Deepy's history) gives that block as reasoning_content, as the model wrote it, instead of an empty <think></think> followed by a second block.
+        messages = [self._reasoning_apart(message) for message in messages]
+        return super().render_messages(tokenizer, messages, tools, add_generation_prompt, thinking_enabled)
+
+    @staticmethod
+    def _reasoning_apart(message):
+        content = message.get("content")
+        match = _THINK_BLOCK_RE.match(content) if message.get("role") == "assistant" and isinstance(content, str) and "reasoning_content" not in message else None
+        return message if match is None else {**message, "reasoning_content": match.group(1), "content": content[match.end():]}
 
     def render_prompt(self, tokenizer, messages, thinking_enabled):
         return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=bool(thinking_enabled))  # it ends where the model writes

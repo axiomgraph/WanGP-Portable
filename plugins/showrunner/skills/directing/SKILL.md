@@ -15,7 +15,8 @@ merges, this document and its actions replace them:
 - no plan file: the document is the plan;
 - the cast's pictures are reference images, never start images;
 - no merge or remux: `assemble` cuts, mixes, levels and subtitles the edit;
-- subtitles come from the shots' `dialogue`, not from transcribing the cut.
+- no SRT files: `assemble` makes the subtitles, from the shots' `dialogue`; on a cut that plays the song, when lyrics subtitles are on, from the
+  lyrics as `check_song` timed them. Never from transcribing the cut.
 
 ## 1. Read before you decide
 
@@ -67,7 +68,7 @@ merges, this document and its actions replace them:
   the brief's pacing, as far as `shot_length` allows; a sung line holds longer. A film's dialogue sets its own rhythm. Planning every shot at the longest window saves
   renders but gives a slow, monotonous cut. A shot length the user set in the brief (`shot_length_range` in `template_advice`) comes first: it can go well beyond these habits.
 - Every speaker gets a voice in the cast: a `voice_description` (age, timbre, accent, pace: "a woman in her seventies, warm and slow,
-  a faint Breton accent") or the user's voice sample. The narrator is a cast member with role narrator and no pictures. `speak` makes
+  a faint Breton accent") or the user's voice sample. The narrator is a cast member with role narrator and no pictures. For recordings, `speak` makes
   each speaker's voice sample once from the description and speaks every line from it, so the voice stays the same from the first
   line to the last.
 - If a recurring person or object has no picture yet, make a master image first and attach it with `cast`. A master is a reference,
@@ -136,7 +137,8 @@ advice's automatic picks.
   retake instead of only the seed.
 - Inspect every take with your own tools before the next decision, then record a `verdict` with a short note and the measured values
   (`black_ranges_seconds`, `cut_times_seconds`, loudness, the transcript of sung or spoken words). Only the user approves; a good verdict
-  of yours leaves the take for the user to review.
+  of yours leaves the take for the user to review. When the brief says the user checks the takes, they are the user's alone: render, do
+  not inspect them, and redo only those the user marks for a redo.
 - When a shot fails twice for the same reason, change the approach (shorter shot, other template, other framing) instead of rerolling,
   and `log` why.
 - The GPU time is the user's: retake a shot at most twice on your own. Then keep its best take, leave it for the user's review with a
@@ -148,18 +150,22 @@ advice's automatic picks.
 The production's edit replaces the merge and remux steps of the film and production skills: put every piece in the document and let
 `assemble` mix it.
 
-- Voices: make every spoken line with `speak(production, shot)` (a list of shot ids speaks a whole narration in one call), never with a
+- For recorded voices, make every spoken line with `speak(production, shot)` (a list of shot ids speaks a whole narration in one call), never with a
   speech template of your own: each speaker speaks from one voice sample for the whole production (a voice described again for each
   line comes out as a new voice every time). To keep a voice the production already has, give one of its lines as the member's voice
   sample with `cast(voice=...)`. `speak`
   records the audio on the line and returns it; a line whose words, note or speaker's voice changed since (the user edits them) has
   no audio in the summary and is spoken again. The line's `note` is performed as a delivery direction where the model takes one.
-- Never write the spoken or sung words in a video prompt (no lines inside `<d>…</d>`, even when a template's example prompt shows them):
-  the model would voice them itself, in a new voice every shot. Speak every line with `speak` first; the prompt only says who speaks,
-  "speaking with natural lip movements synchronized".
-- Unless the advice has `spoken_lines`: the user chose that the video model says the lines (the brief's Voices), knowing that a voice can change from shot to shot, so do not argue for recordings. Write the lines in `dialogue` as usual, exactly as the script has them, and do not `speak` them or lay them on the edit: `render` writes each shot's lines into its prompt, as its model reads them, with the speaker's `voice_description`. Keep their words and "natural lip movements" out of your prompt: that wording is for a recording. Quote nobody there (the model says whatever a prompt quotes, a catchphrase on a cast card too), and call each speaker by their cast name, as the lines do; `render` adds the card of a speaker on screen whom you do not name. These shots last their planned length, not their line's: about 0.4 s a word plus a second, no more, as the model fills time left with words of its own. `render` listens to each of these takes and answers under `heard`: it cuts words before the first line and after the last one, and you need another take when `missing` or `between` is not empty (a line it did not say, words added between two lines). A shot that should run on after its line gets `cut_extra_words: false`. The shots can differ a lot in level; `edit(level_voices=true)` evens them out in the export, when the user asks. A shot of a template that cannot say its lines, or that follows a song or its own audio, works as below.
-- When the user asks in words for the video model's own voices, with nothing recorded first ("use H3's audio", "do not pre-render the voices"), call `edit(voices_from_model=true)`, then tell them what it answers under `tell_the_user` and fix its `warnings`; `false` goes back to recordings. Never switch it on your own, and never answer that it cannot be done.
-- Speaking shots: use the lip-sync template of the advice, `video_length` at least as long as the shot's lines. `render` drives the shot
+- For a recording, speak each line with `speak` and describe the visible performance as the template's prompt guide asks. Keep the spoken words in `dialogue`.
+- When the advice has `spoken_lines`, the user chose that the video model says the lines. Write the speaker, exact words and delivery note in `dialogue`.
+  Follow the selected template's `prompt_guides` for the scene. Leave the lines, speaker labels and any Cast voice samples to `render`.
+  Do not call `speak` or lay the lines on the edit. A shot that follows a song or recording, or uses a template that cannot voice its lines, works as below.
+  `render` listens to each take and reports under `heard`. It cuts extra words before the first line and after the last.
+  Request another take if `missing` or `between` is nonempty. For a shot that should run on, set `cut_extra_words` to false.
+  When the user asks to even out voice levels, `edit(level_voices=true)` does that in the export.
+- When the user asks for the video model's own voices, call `edit(voices_from_model=true)`, relay `tell_the_user` and address the warnings.
+  Set it to false when they ask to return to recordings. Only switch this choice at the user's request.
+- Shots driven by recordings use the lip-sync template of the advice, `video_length` at least as long as the shot's lines. `render` drives the shot
   with its lines (it speaks the ones not spoken yet, one after the other when there are several), pads them with silence to the shot's
   length and trims the shot 0.35 s after them: the model fills the padding with invented words.
   A spoken shot therefore lasts about its line: plan the cut's length from the lines, not from the planned durations. A short reply gives a
@@ -268,6 +274,8 @@ A first version is not the end of the work. When you find a fault, or the user p
 - Two new takes at most for one fault. If it is still there, stop: keep the best take, say plainly what the model cannot do here, and offer what the user can choose (another take, another framing, another line, leaving the shot out). Do not change other things to make up for it.
 - When the user names shots to fix, the tools keep everything else as it is for that task. If the fault needs more, end your turn saying what you would change and what it costs; their answer starts a task that can do it.
 - A change the user asks for as a whole (another actor, a new song, a new style, another structure) is not a fix: do all of it. Say first what it renders again.
+
+When the user asks for ideas, options or suggestions for a shot or a cast member, change nothing: make one concept picture per idea with the image template (the production's style and format, the cast as they look now; a member's idea is made from their current picture and keeps its background unless the user asks for another), and record each idea with `idea` (the shot or the `cast_id`, its text written as the shot's new "what happens" or the member's new description, its picture). Three ideas that really differ, unless the user asks for another number. The user takes one or drops them; do not shoot or update the shot or member yourself.
 
 A deep review is asked by the user after a version, and changes nothing. `deep_review` measures words, subtitles, voices, lips, sound and picture and records its findings on the version; you add what you see by comparing frames with the cast and place pictures (`deep_review(add=[...])`), then tell the user what matters most. A **fault** is measured; a **check** is a suspicion the user judges by eye, so do not present it as a fact.
 

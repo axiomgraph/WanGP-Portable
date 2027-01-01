@@ -1,5 +1,5 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
-"""H3 decoder inference fusions. Preserve the eager path's dtype boundaries."""
+"""Video decoder inference fusions. Preserve the eager path's dtype boundaries."""
 import torch
 import triton
 import triton.language as tl
@@ -8,6 +8,48 @@ from triton.language.extra import libdevice
 from shared.kernels.triton_tuner import LaunchTuner
 
 _TUNER = LaunchTuner("wan2gp_h3_vae_kernels", 5, "H3 VAE")
+
+
+_RGB_ARGS = ["SIZE", "SC", "ST", "SH", "SW", "H", "W"]
+
+
+@triton.jit(do_not_specialize=_RGB_ARGS, do_not_specialize_on_alignment=_RGB_ARGS)
+def _pack_rgb(X, OUT, SIZE, SC, ST, SH, SW, H, W, BLOCK: tl.constexpr):
+    # Consecutive output bytes, even for planar decoder output.
+    byte = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    pixel = byte // 3
+    row = pixel // W
+    src = (byte % 3) * SC + (row // H) * ST + (row % H) * SH + (pixel % W) * SW
+    value = tl.load(X + src, byte < SIZE, 0).to(tl.float32)
+    value = libdevice.add_rn(libdevice.mul_rn(value + 1., 127.5), 0.5)
+    tl.store(OUT + byte, tl.minimum(tl.maximum(value, 0.), 255.).to(tl.uint8), byte < SIZE)
+
+
+def pack_rgb(x):
+    _, frames, height, width = x.shape
+    out = torch.empty((frames, height, width, 3), device=x.device, dtype=torch.uint8)
+    _pack_rgb[(triton.cdiv(x.numel(), 1024),)](x, out, x.numel(), *x.stride(), height, width, 1024, num_warps=4, enable_fp_fusion=False)
+    return out
+
+
+@triton.jit
+def _relu_pairs(X, Y, N, STRIDE, C: tl.constexpr, BLOCK: tl.constexpr):
+    pair = tl.program_id(1)
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = i < 2 * STRIDE
+    # Read adjacent frames as the two halves of each output pixel. The
+    # incomplete pair at the end of a camera batch repeats its only frame.
+    frame = tl.minimum(2 * pair + (i // C) % 2, N - 1)
+    offset = (i // (2 * C)) * C + i % C
+    v = tl.load(X + frame * STRIDE + offset, valid, 0)
+    tl.store(Y + pair * (2 * STRIDE) + i, tl.where(v <= 0, 0., v), valid)
+
+
+def relu_pairs(x):
+    n, c, h, w = x.shape
+    out = torch.empty(((n + 1) // 2, 2 * c, h, w), device=x.device, dtype=x.dtype, memory_format=torch.channels_last)
+    _relu_pairs[(triton.cdiv(2 * c * h * w, 1024), len(out))](x, out, n, c * h * w, c, 1024)
+    return out
 
 
 @triton.jit(do_not_specialize=['ROWS', 'TOKENS', 'HEADS', 'SB', 'ST', 'SH', 'CB', 'CT'], do_not_specialize_on_alignment=['ROWS', 'TOKENS', 'HEADS', 'SB', 'ST', 'SH', 'CB', 'CT'])
@@ -62,7 +104,7 @@ def _swiglu(X, ROWS, D, R: tl.constexpr, BLOCK: tl.constexpr):
 
 
 @triton.jit(do_not_specialize=_ROW_INTS, do_not_specialize_on_alignment=["ROWS"])
-def _residual(X, SCALE, RESIDUAL, ROWS, D, R: tl.constexpr, BLOCK: tl.constexpr):
+def _residual(X, SCALE, RESIDUAL, OUT, ROWS, D, R: tl.constexpr, BLOCK: tl.constexpr):
     """branch * scale + residual with the two roundings of branch.mul_(scale).add_(residual): bit-identical."""
     row, col, valid = _row_tile(ROWS, D, R, BLOCK)
     i = row * D + col
@@ -70,7 +112,7 @@ def _residual(X, SCALE, RESIDUAL, ROWS, D, R: tl.constexpr, BLOCK: tl.constexpr)
     scale = tl.load(SCALE + col, valid, 0).to(tl.float32)
     residual = tl.load(RESIDUAL + i, valid, 0).to(tl.float32)
     scaled = (x * scale).to(X.dtype.element_ty).to(tl.float32)
-    tl.store(X + i, scaled + residual, valid)
+    tl.store(OUT + i, scaled + residual, valid)
 
 
 def row_tiles(rows, width):
@@ -102,13 +144,13 @@ def swiglu_(expanded):
     return expanded[..., :dim]
 
 
-def residual_(branch, scale, residual):
-    width = branch.shape[-1]
+def residual_(branch, scale, residual, *, write_residual=False):
+    width, out = branch.shape[-1], residual if write_residual else branch
     rows = branch.numel() // width
     grid, tile_rows, block = row_tiles(rows, width)
-    _residual[grid](branch, scale, residual, rows, width, tile_rows, block, enable_fp_fusion=False)
-    torch.autograd.graph.increment_version(branch)
-    return branch
+    _residual[grid](branch, scale, residual, out, rows, width, tile_rows, block, enable_fp_fusion=False)
+    torch.autograd.graph.increment_version(out)
+    return out
 
 
 @triton.jit(do_not_specialize=_ROW_INTS, do_not_specialize_on_alignment=["ROWS"])

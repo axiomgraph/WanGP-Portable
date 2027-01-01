@@ -14,7 +14,7 @@ ENGINE_LOCAL_2 = "local_florence_llamajoy"
 ENGINE_QWEN35_4B = "qwen35_4b"
 ENGINE_QWEN35_9B = "qwen35_9b"
 ENGINE_QWEN38_27B = "qwen38_27b"
-ENGINE_QWEN38_9B = "qwen38_9b"
+ENGINE_QWEN38_9B = "qwen38_9b"  # not offered in the UI (poor quality, left out of LLM_ENGINE_CHOICES): reached only by a hand-edited config or tests
 ENGINE_QWEN38_FLASH_NEXT = "qwen38_flash_next"
 ENGINE_INKLING2_MINI = "inkling2_mini"
 ENGINE_QWEN4_35B_A3B = "qwen4_35b_a3b"
@@ -60,7 +60,7 @@ ENGINE_LABELS = {ENGINE_CODEX: "Codex", ENGINE_CLAUDE: "Claude Code", ENGINE_OPE
 # the ids of the local prompt enhancer / Deepy models (the saved enhancer_enabled value)
 ENHANCER_FLORENCE_LLAMA32, ENHANCER_FLORENCE_LLAMAJOY = 1, 2
 ENHANCER_QWEN35_4B, ENHANCER_QWEN35_9B = 3, 4
-ENHANCER_QWEN38_27B, ENHANCER_QWEN38_9B, ENHANCER_QWEN38_FLASH_NEXT = 5, 6, 7
+ENHANCER_QWEN38_27B, ENHANCER_QWEN38_9B, ENHANCER_QWEN38_FLASH_NEXT = 5, 6, 7  # Qwen3.8-9B: not offered in the UI (ENGINE_QWEN38_9B)
 ENHANCER_INKLING2_MINI, ENHANCER_QWEN4_35B_A3B = 8, 9
 QWEN35_ENHANCER_IDS = (ENHANCER_QWEN35_4B, ENHANCER_QWEN35_9B)
 PRIME_ENHANCER_IDS = (ENHANCER_QWEN38_27B, ENHANCER_QWEN38_9B, ENHANCER_QWEN38_FLASH_NEXT, ENHANCER_INKLING2_MINI, ENHANCER_QWEN4_35B_A3B)  # the local models of Deepy Prime
@@ -87,7 +87,7 @@ LLM_ENGINE_CHOICES = [
     ("Florence 2 + Llama Joy 8B (local)", ENGINE_LOCAL_2),
     ("Qwen3.5 VL Abliterated 4B (local)", ENGINE_QWEN35_4B),
     ("Qwen3.5 VL Abliterated 9B (local)", ENGINE_QWEN35_9B),
-    ("Qwen3.8 VL Uncensored 27B (local)", ENGINE_QWEN38_27B),
+    ("Qwen3.8 VL 27B (local)", ENGINE_QWEN38_27B),
     *([("Qwen3.8 VL Flash-Next 125B (local, 80 GB download, 64 GB of RAM)", ENGINE_QWEN38_FLASH_NEXT)] if QWEN38_FLASH_NEXT_VISIBLE else []),
     *([("Inkling 2 Mini VL Uncensored (local, fast, 20 GB download, for 24 GB of VRAM)", ENGINE_INKLING2_MINI)] if INKLING2_MINI_VISIBLE else []),
     *([("Qwen4 35B-A3B VL (local, fast, recommended, 25 to 33 GB download, for 8 GB of VRAM or more)", ENGINE_QWEN4_35B_A3B)] if QWEN4_35B_A3B_VISIBLE else []),

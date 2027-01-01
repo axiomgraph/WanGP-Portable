@@ -1,6 +1,7 @@
 # Copyright (c) 2025-2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 from __future__ import annotations
 from functools import lru_cache
+import ntpath
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Iterable, List, Optional, Union
@@ -101,6 +102,16 @@ def _is_relative_down_path_cached(path: str) -> bool:
         return False
     return any(part not in ("", ".") for part in path.replace("\\", "/").split("/"))
 
+def is_safe_filename(name: str) -> bool:
+    """A single file or folder name, safe to join on both Windows and POSIX."""
+    if not isinstance(name, str) or not name or name.endswith((" ", ".")):
+        return False
+    if any(char in '/\\:*?"<>|' or char < ' ' for char in name):
+        return False
+    # Python 3.13 moved the Windows device-name check from pathlib to ntpath.
+    return not (ntpath.isreserved(name) if hasattr(ntpath, "isreserved") else PureWindowsPath(name).is_reserved())
+
+
 def is_relative_down_path(path: Union[str, os.PathLike]) -> bool:
     """Return True for relative paths that cannot escape a base folder."""
     try:
@@ -153,8 +164,11 @@ def extract_alternate_path(url, lora_dir = None):
 
 def get_download_location(file_name = None, force_path= None, lora_dir = None):
     if file_name is not None:
+        alternate = "|" in file_name and force_path is None
         file_name = extract_alternate_path(file_name, lora_dir)
         if os.path.isabs(file_name): return file_name
+        if alternate:  # Keep a split checkpoint together when its folder lives in a secondary root.
+            return os.path.join(get_smart_download_root(os.path.dirname(file_name)), file_name)
     if force_path is not None and isinstance(force_path, list) and len(force_path): force_path = force_path[0]
     if file_name is not None:
         if force_path is None:
@@ -180,13 +194,13 @@ def get_smart_download_root(force_path = None):
     return _checkpoints_paths[0]
 
 def get_smart_download_location(file_name = None, force_path = None):
+    force_path = _normalize_force_path(force_path)
+    if force_path is None:
+        return get_download_location(file_name)
     if file_name is not None:
         file_name = extract_alternate_path(file_name)
         if os.path.isabs(file_name):
             return file_name
-    force_path = _normalize_force_path(force_path)
-    if force_path is None:
-        return get_download_location(file_name)
     if os.path.isabs(force_path):
         return force_path if file_name is None else os.path.join(force_path, file_name)
     root = get_smart_download_root(force_path)

@@ -24,11 +24,9 @@ Use [Pinokio App](https://pinokio.computer/) with the community *wan2gp* or *wan
 
 [Wan2GP Desktop by GKArtist](https://github.com/GKartist75/Wan2GP-Desktop-Tauri) installs, updates and launches WanGP from a desktop window.
 
-### Method 4: WanGP Manager (Experimental, Windows)
+### Method 4: WanGP Manager (Experimental, Windows and Linux)
 
-WanGP Manager is the official experimental Windows x64 app for guided installation, launching, updates and rollback. **Download:** [WanGPManager.exe](https://github.com/deepbeepmeep/WanGP/releases/latest/download/WanGPManager.exe). This permanent link downloads the latest Manager release.
-
-Run the executable and follow Manager's **Install** tab. It prepares Python and dependencies, recommends a profile for your detected GPU and lets you select a WanGP version. After installation, click **Start WanGP**, then **Open in App** or **Open in Browser**. See the [Manager instructions](../README.md#wangp-manager-experimental-windows).
+Follow the [WanGP Manager guide](WANGP_MANAGER.md) to download the app for Windows x64 or Linux x86_64. Choose **Install / Add** to create a new installation or use an existing one. Manager can set up Python and dependencies for your GPU, launch WanGP and restore a saved version after an update.
 
 ### Manual Installation
 ```bash
@@ -61,6 +59,18 @@ python wgp.py --t2v-1-3B   # Wan Smaller, faster model
 ## Understanding the Interface
 
 When you launch WanGP, you'll see a web interface with several sections:
+
+In December, snow falls from the top of the screen while WanGP is idle. Flakes move with the page as you scroll and turn translucent in front of controls. A little snowman appears when there's room on the app bar.
+
+Snow settles on the model dropdowns and the tool buttons beside them. The model filter icons stay clear. Switching model filters gives the three dropdowns a small shake and dislodges a little snow. Clicking a dropdown, tool button, app tab or gallery tab also shakes snow onto the controls below.
+
+The settings selector, its filter buttons and both rows of buttons below catch falling flakes directly. Click **Apply** to drop its snow onto **Save**, or **Refresh** to drop it onto **Delete**. Clicking **Save** or **Delete** sends that button's snow down to the top of **Prompts**.
+
+The drifts gradually melt. Clicking **Generate** clears the whole button. When generation starts, only the flakes already on screen keep falling.
+
+Hover over the trees in the app bar to reveal the **Snow** switch. Turning it off clears the falling flakes and freezes the snow already on the controls. Your browser remembers the switch across tabs and reloads. If your device uses reduced motion, the snow stays still.
+
+To hide the decorations or keep them year-round, go to **Configuration → General → Christmas Decorations**, choose **Off** or **Always**, then click **Save Settings**.
 
 ### Main Generation Panel
 - **Model Selection**: Dropdown to choose between different models
@@ -184,7 +194,7 @@ Once you're comfortable with basic generation:
 2. **Improve Performance**:
    - Install better attention mechanisms
    - Optimize memory settings
-   - Use compilation for speed
+   - Keep *Transformer Compilation* on CUDA Graph for speed
 
 3. **Join the Community**:
    - [Discord Server](https://discord.gg/g7efUW9jGV) - Get help and share videos

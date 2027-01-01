@@ -13,7 +13,7 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 | --- | --- |
 | **Video** | **Wan 2.1/2.2** and derived models, **MiniMax H3** (including **pi-H3** and **Viggle**), **LTX-2/2.3/2.5**, **Hunyuan Video 1/1.5**, **LongCat Video / Avatar**, **Kandinsky 5/6**, **LTX Video**, **MAGI-2**, **MAGI-Human** |
 | **Image** | **Fibo 2.0**, **FLUX 1/2** and derived models, **FLUX.3 Klein**, **MOSS Image / Edit**, **Krea 2**, **Qwen Image / Edit / Layered**, **Qwen Image 2.1**, **Z-Image**, **SenseNova U1.5/U1.6**, **Ideogram 4 / 4.6**, **HiDream O1**, **Ming Image 0.1/0.2 Design / Design-Layer**, **MiniMax H3-Image / P-H3-Image** |
-| **Speech / TTS** | **Fish Audio Drama 3**, **MOSS-TTS v1.5**, **Qwen3 TTS**, **MiniMax H3 Voice Clone**, **OmniVoice**, **Index TTS 2/2.5**, **KugelAudio**, **Chatterbox**, **ZONOS3 Mini**, **AuK / AuK Flash**, **DramaBox Audio**, **Scenema Audio** |
+| **Speech / TTS** | **Fish Audio Drama 3**, **MOSS-TTS v1.5**, **Qwen3 TTS**, **MiniMax H3 Voice Clone**, **OmniVoice**, **Index TTS 2/2.5**, **KugelAudio**, **Chatterbox**, **ZONOS3 Mini**, **AuK / AuK Flash**, **dots.tts Edit 1.1 / MeanFlow**, **DramaBox Audio**, **Scenema Audio** |
 | **Music / sound effects** | **[ACE Music](https://acemusic.ai) V1 Flash**, **ACE-Step 1.0/1.5/XL**, **HeartMuLa**, **YuE2**, **MiniMax Music 3**, **Stable Audio 3** |
 | **Transcription** | **Nemotron 3.5 Transcribe** |
 | **3D assets** | **Hunyuan3D 2.1**, **TRELLIS.2**, **TripoSG**, **TripoSplat / Idol**, **Pixal3D**, **PartCrafter**, **GeoSAM2**, **Hi3D**, **SUPRA-Tex**, **AnimateAnyMesh**, **Qwen3.5 GLB 3D Coder** |
@@ -99,32 +99,217 @@ WanGP is a one-stop super app for open-source generative models: create videos, 
 
 
 ## 🔥 Latest Updates
-## 12th of December 2026: WanGP v21.20 - A Face for Deepy
-- **ACE Music V1 Flash**: **new Best Music Generator in town**. Compose directly or guide the performance with a **generated ABC score**, your own score, or music transcribed from audio. Control **tempo, key, meter and target duration**, and optionally save the **song plan, ABC notation and MIDI** alongside the audio.
+## 31st of December 2026: WanGP v24.20 - Eve of a New Era
 
-- **Avatar App**: speak or type to an animated character powered by **Deepy Prime** & **Vidu S3**, with its own personality, portrait and voice. Chat one-to-one or bring together **up to three characters**, interrupt them naturally and resume conversations later. They can **search the internet** when Deepy's web access is enabled, and **create images, videos, music and sounds** for you to keep in your gallery. Runs from **16 GB of VRAM**, with a delay before each video reply at that size; **24 GB+ is recommended for real-time animation**. Open **Avatar** from the app bar. [Avatar guide](docs/AVATAR.md).
+### New Models
 
-- **Vidu S3 Avatar**: turn a **portrait and a voice recording or song** into a talking or singing character, with lip sync, expressions and gestures guided by your prompt. Add up to **three reference images** for outfits, props or backgrounds, or use **Live Microphone** to animate the character as you speak. Watch the video appear live in the gallery as it is generated.
+- **MAGI-2 Full 482B**: this big baby (482B parameters!) generates **30-second videos with synchronized stereo sound** from text, a start image or image, video and audio references, using **12 GB of VRAM**, or **8 GB with a speed penalty**. WanGP's unique VRAM optimisations keep memory usage under control and your GPU busy while your PC reads the huge MAGI-2 checkpoint.
 
-- **Vidu S3 Edit + Avatar — Live Upsampling**: refine and enlarge your videos with **DLSS 5 Neural Rendering**, with scaling from **1.5× to 3×**, and smooth motion with **DLSS Frame Generation** (**2×** doubles the frame rate). Both apply as the video is generated, improving the **live preview and saved video**, including live camera edits and microphone-driven avatars. Enable them in **Post Processing** on supported **RTX GPUs on Windows**. The extra GPU work can reduce real-time performance. [DLSS setup](docs/DLSS5.md).
+  Pick **Q4** for NVFP4, W4A8 ConvRot or INT4 ConvRot (**around 250 GB**), or shrink downloads to **as little as 113 GB** and reduce disk reads with **QTIP Q2**.
 
-- **Ideogram v4.6**: generate and edit images in **2, 4 or 8 steps** with an experimental community adaptation of the TurboTime LoRA. Start with **TurboTime 4 Steps** for about **2× faster generation** than the native 12 steps, with comparable quality. **2 Steps** is about **4× faster**, with harsher contrast and less reliable fine details and text; **8 Steps** is the more conservative choice, with a smaller speed gain. Apply **Native 12 Steps (Reset)** to return to the original settings.
+  Start with **16 steps**, accelerate with **Warped Euler + AB2 Audio (10 Steps)**, or use the **DMD2 v3 6 Steps** LoRA profile; choose 8 steps with that profile for Q1.5 or finer detail.
 
-- **Grog3D**: build a **complete 3D mesh of a room or place** from **one to sixteen photos**, video frames, or a mixture of both. Choose **Textured Mesh (PBR)** for a scene ready to explore in the 3D viewer, or **Geometry Only** for a faster result. Grog3D fills in unseen areas with plausible geometry and textures, so those parts are imagined. Use **Outdoor** for gardens, courtyards and other open scenes. Released for **non-commercial research use**.
+  **WanGP Bonus**: calibrated scales improve the precision of widely available Q4 checkpoints for only about **0.5% extra storage**.
 
-- **Kandinsky 6 Pro PDD**: generate **5-second videos with lip-synced speech, music and sound effects in 8 steps**. NVIDIA FastGen's distilled **30B Pro** runs slightly faster than Pro Distilled, with the same memory needs. **Text prompts only**; use Pro Distilled for a start image.
+  **Q4 Activations** offers a **Faster** option that can deliver a **10–20% speedup** at the cost of some precision.
+
+- **Vidu S3 Live VTuber — Become Your Character**: bring a portrait to life with **your webcam, voice and gestures**, or a recorded performance. **Auto Alignment** fits your pose to the portrait, even in close-up. WanGP adds **Lower Latency**, live directions and compatible **DLSS upscaling/frame generation**. Start with **Q4 at 480p** and **VRAM Preload**.
+
+- **Mundus — Step Inside Your Ideas**: turn a description, up to **four photos** or a **360° panorama** into a 3D Gaussian splat world. Build a scene in **8 steps with Fast**, or choose **Dev** and **Recover Hidden Surfaces** to fill gaps with up to eight camera moves before saving. **Walk through it with WASD**, look around and return later.
+
+### Performance
+
+- **Sage3 GP Upgrade**:  Sage3 (RTX50xx only, sorry) gets a 60% speed boost and a slight precision improvement at the same time.
+
+### Deepy
+
+- **Put Your Documents to Work**: drop scripts, PDFs, Office files or notes into **Deepy Prime**. Give **Showrunner** a shot list or discuss a document with **Soulmancer** characters. Preview text and keep originals with saved or exported sessions. Up to **50 MiB per file**. [Guide](docs/DEEPY.md#attach-documents-in-deepy-prime).
+
+- **Your Creative History, in One Place**: search chats from **Prime, Deepy Jobs, Showrunner, Soulmancer and WanDini** while a render runs. Browse conversations, media and files; reuse assets in your current draft or jump back to the original project. Archive, restore or resume personal sessions. [History](docs/DEEPY.md#browse-and-manage-saved-prime-sessions).
+
+### Soulmancer
+
+- **Less Waiting, More Conversation**: **Speculative Replies** can prepare an answer while you pause, including speech and video when resources allow. Keep talking and the draft is discarded. Enabled by default with local Deepy, live transcription and automatic microphone modes; uses extra GPU work during pauses. [Settings](docs/SOULMANCER.md#settings).
+
+- **Keep Your Whole Portrait**: solo conversations fit the video to your photo, extending edges where needed. Groups share a frame size; similar portrait proportions work best.
+
+
+## 27th of December 2026: WanGP v24.10 - Leftovers...
+
+### New Models
+
+- **Loxi-Edit 1.3B**: replace a performer in a video or live camera feed with the character in a reference photo. Keep one person's head, shoulders and upper body in view. **Tiny VAE** is the default for faster input and output; choose the original **Wan 2.1** codecs for more faithful motion and detail. Available in **BF16, INT8 ConvRot and Q4**, with a **Realtime Tiny VAE** preset and a Q4 **Close-Up Camera (W4A8)** preset for tight framing that leaves the original face visible.
+
+- **LiveVAE for H3 and Wan 2.2**: choose **LiveVAE INT8 ConvRot** in **Video VAE** for faster encoding and decoding on supported **MiniMax H3** models and **Wan 2.2 5B, Lucy Edit and Kiwi Edit**. The Wan models also offer the original encoder with the LiveVAE decoder to preserve reference conditioning. Fine textures and motion can differ from the original VAE.
+
+### Soulmancer
+
+- **Direct the Performance**: ask a character to wave while speaking, bow before answering, or perform a short silent sequence. Deepy can direct up to **six movements per line**, lasting up to **15 seconds** in total. Live conversations stay in close-up, and characters keep their outfits and settings until you or the story changes them. You can interrupt actions just like speech. [Actions and appearance](docs/SOULMANCER.md#showing-things-to-the-characters).
+
+### Quality of Life
+
+- **Q4 Autoselect**: **Loxi-Edit, WearAct, Vidu S3 Editing Mini and Vidu S3 Avatar Mini** now offer a single **Q4** model choice. **Configuration > Performance > Q4 Transformer Preference** selects the format: **Auto** prefers **W4A4** on Turing GPUs with Tensor Cores, Ampere and Ada, or **NVFP4** on Blackwell. Choose **W4A8** for more accurate quantization at a slight speed cost. Soulmancer's Q4 choices follow the same preference within their available formats. Install **WGPKernels 1.9.0** for W4A4 acceleration. [Q4 settings](docs/SETTINGS.md#choosing-q4-transformer-weights).
+
+- **Online / Offline Switch**: enable **Configuration > General > Show Online / Offline Switch** to control new model and asset downloads from the app bar. The switch applies to every window of the running server until restart. Starting with **`--offline`** locks it to Offline. [Offline mode](docs/CLI.md#offline-mode).
+
+- **Postprocessor Filters**: choose which interpolation, upscaling, visual refinement, audio and 3D tools appear under **Configuration > Models > Selectable Postprocessors**. Their menus and Extension settings follow your selection; leave a category empty to show all compatible tools. Click **i** to compare processors. Saved settings can still restore a hidden processor for that form. [Model and processor selection](docs/MODELS.md#model-switching-and-custom-models).
+
+- **Check Disk Space Before Downloading**: WanGP checks the combined size of missing model files on each destination drive before starting a download batch. If space is short, it reports how much to free. Servers that do not report every file size get a warning and a check of the known sizes.
+
+### Deepy
+
+- **Control Deepy's Downloads**: **Ask Deepy > Settings > Templates Settings used by Tools > Allow Model Downloads** offers **All Models**, **My Selection and Default Templates**, or **No Downloads**. Installed models remain available in every mode. The policy covers Prime, Zero and Showrunner generation jobs; manual generation keeps its own behavior. Offline mode temporarily enforces No Downloads. Prime also prefers an installed model when other selection criteria tie. [Download policy](docs/DEEPY.md#allow-model-downloads).
+
+## 24th of December 2026: WanGP v24.00 - Goodies Time !
+
+- **Christmas Theme**: snow settles on buttons and menus while WanGP is idle; click to shake it loose. Trees and a snowman join the app bar, and snowfall pauses during generation. Hover over the trees to switch the snow off, or choose **Off / Always** in **Configuration > General > Christmas Decorations**. 
+
+### WanDini (new App!)
+
+- **A New Image Editor**: work on several pictures in tabs, arrange layers, add editable text and copy subjects between images. Projects autosave, with named versions and task history. Export a transparent **PNG**, send the composition to WanGP's gallery, or save an editable **project ZIP**. [WanDini guide](docs/WANDINI.md).
+
+- **Pick, Move and Repair**: click or name a person or object with **SAM 3.1**, lift it onto its own layer and automatically rebuild the background. Move, resize (upsample!), rotate or remove subjects, separate several at once, or split an entire design with **Ming** or **Qwen Image Layered**.
+
+- **Generate and Refine**: paint a repair mask, describe an edit, generate a new object where you draw a circle, or expand the canvas. Compare up to **four choices** and try lower-resolution drafts. Enlarging a subject can automatically upscale it; the whole canvas can also be upscaled or used to generate SVG, textured 3D or video.
+
+- **Turn Objects in 3D**: turn a cutout into a textured mesh, rotate and tilt it inside the picture, then export its posed **GLB**. **Quick 3D** offers a simpler photo relief for modest turns. The background can be repaired as you reposition the object. [3D posing](docs/WANDINI.md#turn-a-cutout-in-3d).
+
+- **Edit with Deepy**: ask Prime to **Suggest** changes for you to review, or **Execute on draft** to perform a sequence of edits with visual checks after each step. Keep the finished draft as one undoable change or cancel it. The editor also works with Deepy switched off. [Deepy editing](docs/WANDINI.md#suggest-or-execute-edits-with-deepy).
+
+### Showrunner
+
+- **Production Cleanup**: **Clean up…** in a production's **…** menu removes unused takes, test renders and replaced media, showing the file count and size first. Files needed by the current edit, cast, media bin and saved versions stay. Removed files go to the trash; empty it to reclaim disk space. Cleanup resets earlier undo history. [Cleanup guide](docs/SHOWRUNNER.md#where-productions-are-kept).
+
+- **Cast Library**: save recurring people, places and things with their pictures, looks, voices and LoRAs, then reuse them across productions. Save one member or the whole cast, import from another production, and share or back up casts as ZIPs. [Cast guide](docs/SHOWRUNNER.md#the-cast).
+
+- **Illustrated Ideas**: ask for **three alternatives** to a character's look, a place or a shot, each with a concept picture. Choose **Use this** to apply one; the previous picture is kept. For a shot, the showrunner rewrites its prompt before the next render.
+
+- **Timeline and Export Tools**: take **snapshots** for start/end images, references or cast pictures. Mark **In / Out** and export just that section with **Part**, including its transitions, sound, text and subtitles. **Frame** on the Deliver page crops the export to cinema, square or portrait formats without generating new shots; the crop is centered. [Timeline guide](docs/SHOWRUNNER.md#the-timeline).
+
+- **Use the Video Generator**: open a shot in WanGP's **Video Generator** with its model, prompt and inputs ready to edit, then bring your chosen result back as a take with **From WanGP…**. Available from Showrunner's tab in WanGP.
+
+- **Review Takes Yourself**: enable **I check the takes myself** alongside review before assembly to skip the showrunner's inspection of every take. Approve the results or mark them for a redo; it retries only the ones you marked.
+
+- **Shot Shortcuts and Browsing**: **Duplicate without its prompt** copies a shot's setup for a new scene. Step between shots with the inspector arrows, resize cast cards and zoom their pictures. Take details show generation time, and completed showrunner tasks report their total duration.
+
+- **Start a New Conversation**: clear the showrunner's conversation while keeping the brief, cast, shots, takes, versions and production media. Useful when old requests keep resurfacing or the chat grows too long. Keep lasting instructions in the brief or shot notes. [Conversation guide](docs/SHOWRUNNER.md#talking-to-the-showrunner).
+
+### Soulmancer
+
+- **Soulmancer Audio Only**: talk with one character or a group without loading the avatar model. Voice-reactive rings replace the video, reducing memory use and the wait for replies. Switch between voice and video within the same conversation; replays and exports still work. Studio keeps video. [Soulmancer guide](docs/SOULMANCER.md#audio-only).
+
+- **Faster Voice Input**: **NVIDIA Unified ASR** joins the microphone options for Deepy, prompts and Soulmancer, covering **25 European languages**. **Auto** selects it for supported languages and Whisper for the others. In Soulmancer, with an NVIDIA or AMD GPU, your words appear while you speak and replies can start sooner. Choose the **Live Voice Model** in **Configuration > Extensions > Speech Recognition**.
+
+### Quality of Life
+
+- **Keep Your Queue After a Crash**: choose **Configuration > General > Save the Queue > Task by Task** to save tasks as they are queued. Pending tasks return after a crash or restart; an interrupted task starts again from the beginning. Launch with **`--paused`** to rearrange the recovered queue before it runs. [Queue recovery](docs/TROUBLESHOOTING.md#the-queue-was-lost-after-a-crash).
+
+- **CUDA Graphs Replace PyTorch Compilation**: the deprecated compilation option is removed; saved selections and **`--compile`** now use **CUDA Graphs**. New Cuda Graphs are much faster to compile, faster to execute, ... 
+
+- **Magic Mask Upgraded**: say bye bye to Mask Generator, all you need is now in new Magic Mask: keywords selection, point & click selection, and as a bonus it is x3 faster [Magic Mask](docs/PROCESSING.md#magic-mask).
+
+- **Magic Object Picker**: use the wand on a **Reference Image** to keep just the subjects you want. Reopen the picker to adjust the selection or restore the original. 
+
+
+### Deepy
+
+- **Deepy Jobs and Publications**: ask Deepy Prime to publish a report, or schedule one-off and recurring work such as morning digests of the internet news, a review of the latest LoRAs published on CivitAI. Choose each job's permissions and whether it waits for idle time, runs between queued tasks or interrupts a generation. Open **Deepy Jobs** with **Alt+J** to manage schedules, read, search and pin documents, download **PDFs** or **ZIPs with attachments**, and receive optional completion notifications. Scheduled jobs require WanGP to stay running with its main web interface. [Jobs and publications guide](docs/DEEPY.md#publications-prime).
+
+- **Deepy Queue Controls**: while a generation runs, ask Prime to make something **next**, add it **at the end**, or **replace** the current job. It can reorder waiting tasks, report progress, warn about overdue jobs and continue a request when its queued media are ready: “make a picture, then animate it.” New work requested during a summon now defaults to running next, preserving the paused generation. [Queue controls](docs/DEEPY.md#prime-queue-controls-and-reports).
+
+
+### New Models
+
+- **ActionMesh V2**: transfer the motion of a **Control Video** to a **rigged, animated 3D mesh**. Supply your own mesh to keep its textures, or let WanGP build one from the first frame. A **3D Refiner** and a **Texturer** can also add detail and paint the mesh before it is animated. Use a steady camera and one fully visible subject; an input mesh should match its starting pose. [3D models](docs/MODELS.md#refine-split-and-animate-existing-meshes).
+
+- **Kandinsky ImageSR 2.0 Flash**: a lighter image enhancer with about **half the weights**, **×2 / ×4** upscaling and a new **×1** option to improve an image at its original size. Available in post-processing and Media Flow. Flash processes the whole picture at once; the regular tiled ImageSR remains the better choice for very large outputs on a small GPU. [Upsampler guide](docs/SPATIAL_UPSAMPLERS.md#kandinsky-sr-20).
+
+- **SAM 3D Objects**: reconstruct selected objects and clothed people from one photo, keeping them as separate parts in a **3D scene** with estimated positions and sizes. Select subjects with **Magic Object Picker**, then choose a quick **Scene Layout** or a colored **Detailed Mesh**. Deepy Prime can move, rotate, resize, extract or remove individual parts. Placement and hidden surfaces are estimates. [Scene reconstruction](docs/MODELS.md#reconstruct-selected-objects-from-one-photo).
+
+- **SAM 3D Body**: recover posed human meshes from a photo of one person or a group, with optional hand refinement. Choose **DINOv3** or the smaller, faster **ViT-H** backbone. Save a static **GLB** and pose data with landmarks and joints; body meshes are untextured and omit clothing and hair.
+
+
+### New Community Plugins
+
+Install them from **Apps & PlugIn Manager**. Many thanks to the following authors:
+
+- **CrossView Warp** by *@GameEnder*: reshoot a video from a new camera angle, static or with keyframed moves, with MiniMax H3 Ref2VA. Showrunner can also use it to reshoot a take.
+
+- **Showrunner Premiere Export** by *@GameEnder*: export a Showrunner edit as an Adobe Premiere Pro project, alone or in a ZIP with its media.
+
+- **Stereo 3D Studio** by *@elliott*: turn pictures and videos into 3D for red / cyan glasses or side-by-side viewers, and move the camera in a 3D preview.
+
+- **Krea 2 Regional LoRA** by *@MR-xBot*: give two or three characters their own LoRAs, prompts and regions in Krea 2 so that their identities stay apart (experimental).
+
+- **SANA-Video 2.5** by *@elliott*: adds NVIDIA's SANA-Video 2.5, text-to-video with synchronized sound.
+
+- **WanGP Studio** by *@Omar92*: start from what you want to make (video, image, audio, speech or 3D) and see only the models that can do it, then link tasks into your own reusable pipelines in a simple node editor.
+
+## 20th of December 2026: WanGP v22.00 - It’s Alive… and Talking!
+
+- **Faster Avatar**: Avatar gets a new name **Soulmancer**. It should run faster on more systems thanks to a new distilled 2 step **PDD** checkpoint, compressed voice weights and video caches, plus **DBM LightVAE** and DLSS shimmer reduction.
+
+- **Soulmancer Studio**: sit in the director's chair with new **Studio** mode. Create productions with up to **eight actors**, three on stage at once. Perform scripts, lip-sync recordings, retake lines or rewind the story. Make quick previews and re-render in **Ultra**. Existing characters and conversations carry over. [Soulmancer guide](docs/SOULMANCER.md).
+
+- **dots.tts Edit 1.1 / MeanFlow**: change words, emotions and pauses in English or Mandarin recordings, or clone a voice. MeanFlow synthesizes speech in **four steps**.
+
+- **More 3D**: **FLiTo** turns one image into meshes or Gaussian splats in one or four steps, with experimental PBR materials and texture transfer. **Direct3D-V3** adds fine geometry to existing meshes at 512, 1024 or 1536 detail levels.
+
+- **TaoMate-RefVSR**: restore video detail from matching reference photos, through an H3 Ref2VA **3 + 2-step** preset or **2× / 3× / 4×** post-processing. Optional tiling lowers memory use.
+
+- **ObsSplat**: upscale video **2× or 4×**, double its frame rate, or do both in one pass. Available in supported live workflows and Late Post Processing.
+
+- **MOSSFET v1 / v2**: optional decoders for **MOSS Image/Edit, FLUX.2 and FLUX.3**, offering different detail and texture rendering. Colors can shift; compare with the original decoder.
+
+- **Deepy on Call**: you can ask Deepy a question or steer the work in the middle of a generation, the gen will pause and resume automatically. 
+
+- **Tidier Workspaces**: browse your gallery while plugins work in theirs, spot active sessions and manage app projects by category. 
+
+- **Less Waiting, Less Memory**: **MMGP 5.3** reuses CUDA graphs across compatible layers to reduce setup and memory overhead.
+
+- **WanGP Manager 0.1.25**: light/dark themes, faster startup, **Update & Start**, release notes and optional startup update checks. Update compatible kernels without duplicating environments, restore older kernels, pin rollback versions and clean up unused environments with disk-space estimates.
+
+## 14th of December 2026: WanGP v21.30 - This ain't Real?
+
+- **pi-H3 Everywhere**: H3 finetunes and many more H3 variants get the DWD treatment: generate frames directly, skipping video VAE decoding. Select *pi-H3 DWD* in your model's configuration options for 2- or 4-step generation, with both 1.5 and 1.0 available. Supported Ref2VA models also offer *DWD UltraFrame*, with *2+1 Fast* and *3+1 Cinema* modes. Select *One Phase* and clear any accelerator profile; DWD loads its own acceleration and sets the sampling schedule automatically.
+
+- **Soulmancer App Optimisations**: conversations should now work with as little as *10 GB of VRAM*, with considerably shorter delays between turns. Update to the latest kernels and DLSS 5 components to get the full speedup: older versions can make the app *up to 4 times slower*. [Soulmancer guide](docs/SOULMANCER.md) · [Kernel installation](docs/INSTALLATION.md) · [DLSS setup](docs/DLSS5.md).
+
+- **WearAct — Real-Time Virtual Try-On**: change outfits in a live camera feed or an existing video, using one garment photo as the reference. Find *WearAct 480p 5B* in the Wan 2.2 video family. Add the garment under *Reference Image*, describe the clothing to replace, then load a video or choose *Start a Realtime Session* and click *Generate*.
+
+  This lightweight model is a good fit for *Memory Profile 1*, even on GPUs with little VRAM. Choose NVFP4 for RTX 50-series cards or W4A8 for RTX 30- and 40-series cards. If playback looks choppy, enable *DLSS Frame Generation* under *Post Processing > Temporal Upsampling* for smoother motion on supported hardware.
+
+
+## 12th of December 2026: WanGP v21.21 - A Face for Deepy
+- **ACE Music V1 Flash**: *new Best Music Generator in town*. Compose directly or guide the performance with a generated ABC score, your own score, or music transcribed from audio. Control tempo, key, meter and target duration, and optionally save the song plan, ABC notation and MIDI alongside the audio.
+
+- **Soulmancer App**: speak or type to an animated character powered by Deepy Prime & Vidu S3, with its own personality, portrait and voice. Chat one-to-one or bring together up to three characters, interrupt them naturally and resume conversations later. They can search the internet when Deepy's web access is enabled, and create images, videos, music and sounds for you to keep in your gallery. WanGP enables Soulmancer by default on GPUs with *10 GB of VRAM or more*. On smaller GPUs, enable it in *Apps & PlugIn Manager*. For real-time animation, *24 GB or more is recommended*. [Soulmancer guide](docs/SOULMANCER.md).
+
+*New in v21.21*: Give custom voices to your own avatars, export them and share them with other users ! also one click export of a conversation with your avatars to show them off.
+
+- **Vidu S3 Avatar**: turn a portrait and a voice recording or song into a talking or singing character, with lip sync, expressions and gestures guided by your prompt. Add up to three reference images for outfits, props or backgrounds, or use *Live Microphone* to animate the character as you speak. Watch the video appear live in the gallery as it is generated.
+
+- **Vidu S3 Edit + Avatar — Live Upsampling**: refine and enlarge your videos with *DLSS 5 Neural Rendering*, with scaling from 1.5× to 3×, and smooth motion with *DLSS Frame Generation* (2× doubles the frame rate). Both apply as the video is generated, improving the live preview and saved video, including live camera edits and microphone-driven avatars. Enable them in *Post Processing* on supported RTX GPUs on Windows. The extra GPU work can reduce real-time performance. [DLSS setup](docs/DLSS5.md).
+
+- **Ideogram v4.6**: generate and edit images in 2, 4 or 8 steps with an experimental community adaptation of the TurboTime LoRA. Start with *TurboTime 4 Steps* for about 2× faster generation than the native 12 steps, with comparable quality. *2 Steps* is about 4× faster, with harsher contrast and less reliable fine details and text; *8 Steps* is the more conservative choice, with a smaller speed gain. Apply *Native 12 Steps (Reset)* to return to the original settings.
+
+- **Grog3D**: build a complete 3D mesh of a room or place from one to sixteen photos, video frames, or a mixture of both. Choose *Textured Mesh (PBR)* for a scene ready to explore in the 3D viewer, or *Geometry Only* for a faster result. Grog3D fills in unseen areas with plausible geometry and textures, so those parts are imagined. Use *Outdoor* for gardens, courtyards and other open scenes. Released for *non-commercial research use*.
+
+- **Kandinsky 6 Pro PDD**: generate 5-second videos with lip-synced speech, music and sound effects in 8 steps. NVIDIA FastGen's distilled 30B Pro runs slightly faster than Pro Distilled, with the same memory needs. *Text prompts only*; use Pro Distilled for a start image.
+
+- **H3 DWD UltraFrame**: the Decoder without Decoder (that is without a VAE) exists now for H3 Ref2VA. At 2 steps, you will generate 5s of 480p in only 4s on a RTX5090 ! Choose *2+1 Fast* or *3+1 Cinema* for finer motion and detail: two or three low-resolution steps, followed by one high-resolution step that delivers frames directly
 
 ## 10th of December 2026: WanGP v21.11 - It's Real Time, Baby!
 
-- **Vidu S3 Edit — Realtime Edits**: change your outfit or background **live**, at **30 fps at 480p on an RTX 5090**, or around **14 fps at 1376×768 with NVFP4** using *WanGP ultra optimized engine*. Guide the makeover with up to **two reference images**, or edit existing videos while preserving their motion and soundtrack.
+- **Vidu S3 Edit — Realtime Edits**: change your outfit or background live, at *30 fps at 480p on an RTX 5090*, or around 14 fps at 1376×768 with NVFP4 using *WanGP ultra optimized engine*. Guide the makeover with up to two reference images, or edit existing videos while preserving their motion and soundtrack.
 
-  Click the **live button under Control Video**, then **Generate**. For 30 fps, choose **Real Time, Unlock FPS**, **LightVAE** and **Memory Profile 1 or 3**, with enough VRAM to keep the model loaded. For better edits, use the **Prompt Enhancer** after starting the camera or loading your video.
+  Click the live button under *Control Video*, then *Generate*. *Override Frames Per Second* defaults to *Control Video fps*. Files keep their original frames and timing. Cameras follow their capture rate and skip frames evenly when processing falls behind. Select a fixed rate to resample files or cap the camera rate. For faster live edits, use *LightVAE* and *Memory Profile 1, 3 or 3+*. For better edits, use the *Prompt Enhancer* after starting the camera or loading your video.
 
-- **Ideogram v4.6**: generate and edit images in **12 steps**, about **3× faster than v4**, with **half the model memory**. Use **Magic Prompt** to build structured **JSON prompts**, or arrange elements visually with the **Prompt Helper**. No curly-brace wrestling required! **Snapback** preserves untouched areas of the main reference image; turn it off for a full restyle.
+- **Ideogram v4.6**: generate and edit images in 12 steps, about *3× faster than v4*, with half the model memory. Use *Magic Prompt* to build structured JSON prompts, or arrange elements visually with the *Prompt Helper*. No curly-brace wrestling required! *Snapback* preserves untouched areas of the main reference image; turn it off for a full restyle.
 
-- **H3 Reference Compression**: up to **2× faster Ref2VA generation** with control videos or reference images. Enable **Compress Control Video and Reference Frames** to skip static and repeated content. Start with **On**; **Strong** can lose detail in busy scenes. Off by default; requires **Step Skipping > No Skipping**.
+- **H3 Reference Compression**: up to *2× faster Ref2VA generation* with control videos or reference images. Enable *Compress Control Video and Reference Frames* to skip static and repeated content. Start with *On*; *Strong* can lose detail in busy scenes. Off by default; requires *Step Skipping > No Skipping*.
 
-- **Qwen4 — Reads Faster**: **Deepy and Showrunner** read long contexts **about 2× faster**, with short follow-up reads **up to nearly 3× faster** once warmed up, when the model fits in VRAM. Gains depend on prompt length and available memory.
+- **Qwen4 — Reads Faster**: Deepy and Showrunner read long contexts *about 2× faster*, with short follow-up reads *up to nearly 3× faster* once warmed up, when the model fits in VRAM. Gains depend on prompt length and available memory.
 
 ## 7th of December 2026: WanGP v21.01 - The Alpha and the Omega
 
@@ -439,7 +624,7 @@ Choose a guided installation method from the list below.
 
 1. **[Bat/SH scripts](#one-click-batsh-script-auto-installer)** — install and maintain WanGP from the included scripts.
 2. **[Pinokio](#one-click-installers)** — use the community installer in Pinokio.
-3. **[WanGP Manager](#wangp-manager-experimental-windows)** — the experimental official Windows app for guided installation, launching, updates and rollback.
+3. **[WanGP Manager](#wangp-manager)** — the experimental desktop app for guided installation, launching, updates and rollback on Windows and Linux.
 
 Manual installation instructions follow these options below.
 
@@ -497,17 +682,13 @@ Use this script to manage and switch between your sandboxed environments safely.
 
 In [Pinokio](https://pinokio.computer/), use the *wan2gp* or *wan2gp-amd* community script by **Morpheus**.
 
-### WanGP Manager (Experimental, Windows)
+<a id="wangp-manager-experimental-windows"></a>
 
-**WanGP Manager is an experimental Windows x64 app.** It guides you through choosing an installation folder, a WanGP version and the recommended profile for your detected GPU. It installs Python and dependencies for you, then lets you launch WanGP in its own app window or your browser. You can also update a managed installation, try an older build or roll back to a saved version.
+### WanGP Manager
 
-**Download:** [WanGPManager.exe](https://github.com/deepbeepmeep/WanGP/releases/latest/download/WanGPManager.exe). This permanent link downloads the latest Manager release.
+Download the experimental desktop app for [Windows x64](https://github.com/deepbeepmeep/WanGP/releases/latest/download/WanGPManager.exe) or [Linux x86_64](https://github.com/deepbeepmeep/WanGP/releases/latest/download/WanGPManager-x86_64.AppImage). Open **Install / Add** to set up WanGP with the recommended GPU profile or register an existing installation.
 
-Run `WanGPManager.exe`, open Manager and follow **Install / Add**. Already have WanGP? Choose **Use existing installation** at the top, browse to its folder and let Manager detect its saved, `env_uv` or venv environment. You can also select a Conda environment. Registration leaves your packages unchanged. Choose **Update WanGP → Prepare latest update**, then confirm **Update WanGP** after reviewing the result. No new WanGP installation is required. Existing-installation updates require a Git checkout and a Conda or virtual environment.
-
-To update **Manager itself**, download the same installer, close Manager and run it. **Update in place** is selected for upgrades; it preserves your installation list and preferences. You do not need to uninstall first. **Preferences → Check for Manager updates** checks for a newer installer.
-
-The official [WanGP repository](https://github.com/deepbeepmeep/WanGP) is selected by default. Model downloads, generation and Deepy remain in WanGP's web interface. To reuse existing checkpoints, add all of your checkpoint folders in WanGP's configuration.
+The [WanGP Manager guide](docs/WANGP_MANAGER.md) covers installation, launching, updates, rollback and disk cleanup.
 
 ### Manual installation: (for RTX20xx - RTX50xx)
 
@@ -571,7 +752,7 @@ scripts\gputrim.cmd
 Trimming briefly applies memory pressure to encourage Windows to move idle GPU allocations to system RAM, then releases its allocations and displays updated usage. It can briefly stall GPU applications, and savings are not guaranteed. By default, it refuses if a process other than the Windows desktop compositor uses more than 1 GB; close GPU-heavy applications before retrying.
 
 #### Update the application (stay in the current python / pytorch version):
-In WanGP Manager, use **Update WanGP → Prepare latest update**, review the result and confirm **Update WanGP**. For another guided installer, use its update action or the included update script.
+In [WanGP Manager](docs/WANGP_MANAGER.md#update-wangp), choose **Update & Start** on **Overview**. To review an available update without launching, choose **Update WanGP → Review update** and confirm **Update WanGP**. For another guided installer, use its update action or the included update script.
 
 For a manual installation, get in the directory where WanGP is installed and:
 ```bash
@@ -647,7 +828,7 @@ This automated script will:
 
 ## 📦 Installation
 
-See the [guided installation methods](#-quick-start), including **[WanGP Manager (Experimental, Windows)](#wangp-manager-experimental-windows)** and its permanent download link. The guides below cover manual installation and optional components.
+For guided setup, see the [WanGP Manager guide](docs/WANGP_MANAGER.md) or [other installation methods](#-quick-start). The guides below cover manual installation and optional components.
 
 ### Nvidia
 For detailed installation instructions for different GPU generations:

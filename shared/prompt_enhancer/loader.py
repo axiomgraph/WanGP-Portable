@@ -79,6 +79,17 @@ def download_prompt_enhancer_assets(enhancer_enabled: int, qwen_backend: str = "
     return downloaded
 
 
+def missing_prompt_enhancer_files(config) -> list[str]:
+    """Files the engine of this configuration would download before it could run."""
+    from shared.prompt_enhancer.config import PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT, PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, normalize_prompt_enhancer_speculative_decoding
+    from shared.utils.download import download_def_missing_files
+
+    missing = []
+    ensure_prompt_enhancer_assets(lambda **download_def: missing.extend(download_def_missing_files(download_def)), config.get("enhancer_enabled", 0), config.get("prompt_enhancer_quantization", "quanto_int8"),
+                                  normalize_prompt_enhancer_speculative_decoding(config.get(PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT)))
+    return missing
+
+
 def unload_prompt_enhancer_models(*models):
     seen = set()
     for model in models:
@@ -232,6 +243,9 @@ def load_prompt_enhancer_runtime(process_files_def, enhancer_enabled: int, qwen_
         runtime.image_caption_model.eval()
         runtime.pipe_models["vision_tower_model"] = vision_tower_model
         runtime.pipe_models["embedding_model"] = caption_embedding_model
+        # Keep the resolved variant and weight format for diagnostics, without the checkpoint path.
+        runtime.llm_model._prompt_enhancer_variant = qwen35_variant
+        runtime.llm_model._prompt_enhancer_quantization = quantization
         runtime.llm_model._mm_pinned_pool = True  # the prompt enhancer's and Deepy Prime's language model decodes token by token: its blocks enter MMGP's pinned pool
         # Deepy's Keep in Reserved RAM: pinned for good and never given back to other models' RAM needs ("experts": its expert banks too)
         from shared.deepy.config import deepy_reserved_ram, deepy_reserved_ram_attributes, get_deepy_runtime_config

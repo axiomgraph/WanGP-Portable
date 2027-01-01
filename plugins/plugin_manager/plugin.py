@@ -3,6 +3,7 @@ from shared.gradio.progress import WangpProgress
 import json
 import os
 import traceback
+from html import escape
 from shared.utils.config_store import config_lock, write_config, update_config
 from shared.utils.plugins import INSTALLED_REMOTE_PLUGINS_KEY, WAN2GPPlugin, compare_release_metadata, is_wangp_compatible, normalize_plugin_types, plugin_id_from_url
 from . import discovery
@@ -43,16 +44,20 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             component_constructor=self.create_plugin_manager_ui,
         )
 
-    def _build_navigation_html(self):
-        return self.app.app_bar.refresh_default()
-
-    def information_cards_html(self):
+    def information_cards_html(self, plugins_info=None):
+        if plugins_info is None:
+            plugins_info = self.app.plugin_manager.get_plugins_info()
         catalog = dict(getattr(self, '_community_plugins_cache', None) or {})
-        catalog.update({p['id']: p for p in self.app.plugin_manager.get_plugins_info()})
+        catalog.update({p['id']: p for p in plugins_info})
         return ''.join(discovery.information_card(dict(plugin, id=pid)) for pid, plugin in catalog.items())
 
     def refresh_html(self):
-        return self._build_plugins_html(), *self._build_available_plugins_html_outputs()
+        plugins_info = self.app.plugin_manager.get_plugins_info()
+        installed_ids = {plugin["id"] for plugin in plugins_info}
+        enabled = self._build_plugins_html(plugins_info)
+        local = [self._build_local_available_plugins_html(kind, plugins_info) for _, _, kind in DISCOVER_PLUGIN_TYPE_TABS]
+        community = [self._build_community_plugins_html(kind, installed_ids) for _, _, kind in DISCOVER_PLUGIN_TYPE_TABS]
+        return enabled, *local, *community, self.app.app_bar.refresh_default(plugins_info)
 
     def _get_js_script_html(self):
         js_code = """
@@ -261,12 +266,6 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             self._community_plugins_cache = {}
             return {}
 
-    def _build_community_plugins_html_outputs(self):
-        return [self._build_community_plugins_html(plugin_type) for _, _, plugin_type in DISCOVER_PLUGIN_TYPE_TABS]
-
-    def _build_available_plugins_html_outputs(self):
-        return self._build_local_available_plugins_html_outputs() + self._build_community_plugins_html_outputs() + [self._build_navigation_html()]
-
     def _available_outputs_count(self):
         return len(DISCOVER_PLUGIN_TYPE_TABS) * 2 + 1
 
@@ -278,11 +277,11 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
         required_version = required_version.strip() if isinstance(required_version, str) else str(required_version).strip()
         if not required_version or is_wangp_compatible(required_version, self.WanGP_version):
             return required_version, False, ""
-        text = f"Need WanGP v{required_version}"
+        text = f"Need WanGP v{escape(required_version)}"
         return required_version, True, f"<span class='plugin-incompatible-badge' title='{text}'>{text}</span>"
 
     def _requirement_actions_html(self, required_version):
-        return f"<div class='plugin-item-actions'><span class='plugin-requirements-not-met'>Need WanGP v{required_version}</span></div>"
+        return f"<div class='plugin-item-actions'><span class='plugin-requirements-not-met'>Need WanGP v{escape(required_version)}</span></div>"
 
     def _empty_community_message(self, plugin_type):
         if plugin_type is None:
@@ -290,9 +289,10 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
         label = next(label for _, label, tab_type in DISCOVER_PLUGIN_TYPE_TABS if tab_type == plugin_type)
         return f"No available {label.lower()} found."
 
-    def _build_community_plugins_html(self, plugin_type=None):
+    def _build_community_plugins_html(self, plugin_type=None, installed_plugin_ids=None):
         try:
-            installed_plugin_ids = {p['id'] for p in self.app.plugin_manager.get_plugins_info()}
+            if installed_plugin_ids is None:
+                installed_plugin_ids = {p["id"] for p in self.app.plugin_manager.get_plugins_info()}
             remote_plugins = self._get_community_plugins_info()
             community_plugins = [
                 dict(p, id=plugin_id) for plugin_id, p in remote_plugins.items()
@@ -310,9 +310,6 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
         items_html = ""
         for plugin in community_plugins:
             name = plugin.get('name')
-            author = plugin.get('author') or "Unknown"
-            version = plugin.get('version', 'N/A')
-            description = plugin.get('description') or "No description provided."
             type_badges_html = self._build_type_badges_html(plugin)
             url = plugin.get('url')
 
@@ -321,12 +318,11 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             if not name:
                 name = plugin_id_from_url(url) or "Unknown Plugin"
             
-            safe_url = url.replace("'", "\\'")
             required_version, incompatible, incompat_html = self._wan2gp_requirement_html(plugin)
             actions_container_html = self._requirement_actions_html(required_version) if incompatible else f"""
                 <div class="plugin-item-actions">
                     <div class="plugin-action-row">
-                        <button class="plugin-action-btn" onclick="handleStoreInstall(this, '{safe_url}')">Download</button>
+                        <button class="plugin-action-btn" data-plugin-url="{escape(url)}" onclick="handleStoreInstall(this, this.dataset.pluginUrl)">Download</button>
                     </div>
                 </div>
             """
@@ -334,18 +330,12 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             items_html += f"""
             <div class="plugin-item{' plugin-important' if plugin.get('important') else ''}">
                 {discovery.card_header(dict(plugin, name=name), type_badges_html + incompat_html)}
-                <div class="plugin-item-info">
-                    <span class="version">version {version} by {author}</span>
-                    <span class="description">{description}</span>
-                </div>
+                {discovery.card_metadata(plugin)}
                 {actions_container_html}
             </div>
             """
 
         return f"<div class='plugin-list'>{items_html}</div>"
-
-    def _build_local_available_plugins_html_outputs(self):
-        return [self._build_local_available_plugins_html(plugin_type) for _, _, plugin_type in DISCOVER_PLUGIN_TYPE_TABS]
 
     def _empty_local_available_message(self, plugin_type):
         if plugin_type is None:
@@ -353,8 +343,9 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
         label = next(label for _, label, tab_type in DISCOVER_PLUGIN_TYPE_TABS if tab_type == plugin_type)
         return f"No disabled local {label.lower()} available."
 
-    def _build_local_available_plugins_html(self, plugin_type=None):
-        plugins_info = self.app.plugin_manager.get_plugins_info()
+    def _build_local_available_plugins_html(self, plugin_type=None, plugins_info=None):
+        if plugins_info is None:
+            plugins_info = self.app.plugin_manager.get_plugins_info()
         enabled_user_plugins = set(self.server_config.get("enabled_plugins", []))
         installed_remote_plugins = set(self.server_config.get(INSTALLED_REMOTE_PLUGINS_KEY, []))
         local_plugins = [
@@ -368,7 +359,6 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
         items_html = ""
         for plugin in local_plugins:
             plugin_id = plugin['id']
-            author = plugin.get('author') or "Unknown"
             type_badges_html = self._build_type_badges_html(plugin)
             is_bundled = not plugin.get('uninstallable', True)
             bundled_badge_html = '<span class="plugin-bundled-badge" title="Included with WanGP, cannot be uninstalled">Included</span>' if is_bundled else ''
@@ -388,19 +378,17 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             """
             item_class = ("plugin-item incompatible" if incompatible else "plugin-item") + (" plugin-important" if plugin.get('important') or plugin.get('id') in FEATURED_APPS else "")
             items_html += f"""
-            <div class="{item_class}" data-plugin-id="{plugin_id}">
+            <div class="{item_class}" data-plugin-id="{escape(plugin_id)}">
                 {discovery.card_header(plugin, bundled_badge_html + type_badges_html + incompat_html)}
-                <div class="plugin-item-info">
-                    <span class="version">version {plugin['version']} by {author}</span>
-                    <span class="description">{plugin.get('description', 'No description provided.')}</span>
-                </div>
+                {discovery.card_metadata(plugin)}
                 {actions_container_html}
             </div>
             """
         return f"<div class='plugin-list'>{items_html}</div>"
 
-    def _build_plugins_html(self):
-        plugins_info = self.app.plugin_manager.get_plugins_info()
+    def _build_plugins_html(self, plugins_info=None):
+        if plugins_info is None:
+            plugins_info = self.app.plugin_manager.get_plugins_info()
         enabled_user_plugins = self.server_config.get("enabled_plugins", [])
         all_user_plugins_info = [p for p in plugins_info if not p.get('system')]
         remote_plugins_info = self.app.plugin_manager.get_merged_catalog_entries(use_remote=False)
@@ -502,18 +490,18 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             for plugin in user_plugins:
                 plugin_id = plugin['id']
                 uninstallable = plugin.get('uninstallable', True)
-                author = plugin.get('author') or "Unknown"
                 type_badges_html = self._build_type_badges_html(plugin)
                 
                 update_notice_html = ''
                 item_classes = []
                 if uninstallable and plugin_id in remote_plugins_info:
                     remote_entry = remote_plugins_info[plugin_id]
-                    if compare_release_metadata(remote_entry, plugin) > 0:
-                        remote_version = remote_entry.get('version') or remote_entry.get('date') or "unknown"
-                        update_notice_html = (
-                            f'<span class="update-available-notice">New version {remote_version} is available !</span>'
-                        )
+                    if self.app.plugin_manager.plugin_update_available(plugin_id, remote_entry, plugin):
+                        notice = "New commits available"
+                        if compare_release_metadata(remote_entry, plugin) > 0:
+                            remote_version = remote_entry.get('version') or remote_entry.get('date')
+                            notice = f"New version {remote_version} is available"
+                        update_notice_html = f'<span class="update-available-notice">{escape(notice)}</span>'
                         item_classes.append('update-available')
 
                 bundled_badge_html = ''
@@ -541,12 +529,9 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
                     actions_container_html = f'<div class="plugin-item-actions">{actions_html}</div>'
                 
                 user_items_html += f"""
-                <div class="plugin-item {' '.join(item_classes)}" data-plugin-id="{plugin_id}" draggable="true">
+                <div class="plugin-item {' '.join(item_classes)}" data-plugin-id="{escape(plugin_id)}" draggable="true">
                     {discovery.card_header(plugin, bundled_badge_html + type_badges_html + update_notice_html + incompat_html)}
-                    <div class="plugin-item-info">
-                        <span class="version">version {plugin['version']} by {author}</span>
-                        <span class="description">{plugin.get('description', 'No description provided.')}</span>
-                    </div>
+                    {discovery.card_metadata(plugin)}
                     {actions_container_html}
                 </div>
                 """
@@ -589,7 +574,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
 
                     with gr.Accordion("Install from URL", open=True):
                         with gr.Group():
-                            self.plugin_url_textbox = gr.Textbox(label="GitHub URL", placeholder="https://github.com/user/wan2gp-plugin-repo")
+                            self.plugin_url_textbox = gr.Textbox(label="GitHub or GitLab URL", placeholder="https://github.com/user/wan2gp-plugin-repo")
                             self.install_plugin_button = gr.Button("Download and Install from URL")
 
             self.operation_progress = WangpProgress.component()
@@ -634,9 +619,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
         if hasattr(self, '_community_plugins_cache'):
             del self._community_plugins_cache
 
-        installed_html = self._build_plugins_html()
-        available_outputs = [gr.update(value=html) for html in self._build_available_plugins_html_outputs()]
-        return gr.update(value=installed_html), *available_outputs
+        return tuple(gr.update(value=html) for html in self.refresh_html())
 
     def _refresh_catalog(self, progress=WangpProgress()):
         self.app.plugin_manager.refresh_catalog(installed_only=True, use_remote=False)
@@ -649,7 +632,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             gr.Info("One app or plugin update is available")
         else:
             gr.Info(f"{updates_available} app and plugin updates are available")
-        return self._build_plugins_html(), *self._build_available_plugins_html_outputs()
+        return self.refresh_html()
 
     def _count_available_updates(self) -> int:
         try:
@@ -665,7 +648,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
                 if not plugin_id or plugin_id not in remote_plugins_info:
                     continue
                 remote_entry = remote_plugins_info[plugin_id]
-                if compare_release_metadata(remote_entry, plugin) > 0:
+                if self.app.plugin_manager.plugin_update_available(plugin_id, remote_entry, plugin):
                     count += 1
             return count
         except Exception:
@@ -741,7 +724,7 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
             gr.Warning(result_message)
         if hasattr(self, '_community_plugins_cache'):
             del self._community_plugins_cache
-        return self._build_plugins_html(), *self._build_available_plugins_html_outputs(), ""
+        return (*self.refresh_html(), "")
 
     def _handle_plugin_action_from_json(self, payload_str: str, progress=WangpProgress()):
         if not payload_str:
@@ -812,4 +795,4 @@ class PluginManagerUIPlugin(WAN2GPPlugin):
         if hasattr(self, '_community_plugins_cache'):
             del self._community_plugins_cache
 
-        return self._build_plugins_html(), *self._build_available_plugins_html_outputs()
+        return self.refresh_html()

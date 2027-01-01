@@ -2,6 +2,7 @@
 <!-- Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt) -->
 <html lang="en">
 <head>
+  <script defer src="diagnostics/panel.js"></script>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
   <meta name="theme-color" content="#0c4b69">
@@ -15,12 +16,15 @@
   <link rel="stylesheet" href="assets/image_zoom.css">
   <link rel="stylesheet" href="assets/workspaces.css">
   <link rel="stylesheet" href="assets/app_player.css">
+  <link rel="stylesheet" href="assets/session_browser.css">
   <!-- PAGE GPU -->
   <script defer src="assets/transport.js"></script>
   <script defer src="assets/form_sync.js"></script>
   <script defer src="assets/workspaces.js"></script>
   <script defer src="assets/media_view.js"></script>
   <script defer src="assets/app_player.js"></script>
+  <script defer src="assets/plugin_chat.js"></script>
+  <script defer src="assets/session_browser.js"></script>
   <script defer src="assets/image_zoom.js"></script>
   <script defer src="assets/mesh_viewer.js"></script>
   <script defer src="assets/app.js"></script>
@@ -29,7 +33,7 @@
   <script defer src="assets/voice.js"></script>
 </head>
 <body data-deepy-app>
-  <header class="app-header"><div class="app-heading"><strong>Wan<sup>GP</sup> - <span id="deepy-name">Deepy</span></strong><div class="session-bar" hidden><span class="context-picker-kind" role="img" aria-label="Session" title="Session"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v12H9l-5 4V4Z"/></svg></span><select id="saved-session" aria-label="Saved conversation"></select><button id="rename-session" type="button" aria-label="Rename session" title="Rename session"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m16 3 5 5M4 20l5-1L21 7a2 2 0 0 0-5-5L4 14l-1 7Z"/></svg></button><button id="delete-session" type="button" aria-label="Delete session" title="Delete session" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg></button></div></div></header>
+  <header class="app-header"><div class="app-heading"><strong>Wan<sup>GP</sup> - <span id="deepy-name">Deepy</span></strong><div class="session-bar" hidden><span class="context-picker-kind" role="img" aria-label="Session" title="Session"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v12H9l-5 4V4Z"/></svg></span><select id="saved-session" aria-label="Saved conversation"></select><button id="rename-session" type="button" aria-label="Rename session" title="Rename session"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m16 3 5 5M4 20l5-1L21 7a2 2 0 0 0-5-5L4 14l-1 7Z"/></svg></button><button id="delete-session" type="button" aria-label="Delete session" title="Delete session" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/></svg></button><button id="stop-run" type="button" hidden>Stop This Run</button></div></div></header>
   <div id="connection" role="alert" hidden>Not connected</div>
   <div id="app-notice" role="status" hidden></div>
   <main>
@@ -73,7 +77,7 @@
       <section id="mesh-details" class="gallery-details" aria-label="Selected 3D asset information"><h2>Media information</h2><iframe id="mesh-info" title="Selected 3D asset details" sandbox></iframe></section>
     </section>
     <section id="settings-view" class="view settings-view" aria-label="Deepy settings" hidden>
-      <header class="settings-header"><h1>Settings</h1><p>Choose defaults and existing settings templates for Deepy.</p></header>
+      <header class="settings-header"><h1>Settings</h1><p>Choose defaults and existing settings templates for Deepy.</p><button type="button" data-performance-diagnostics="Deepy">Performance Diagnostics</button></header>
       <div class="settings-tabs" role="tablist" aria-label="Settings categories">
         <button id="properties-tab" type="button" role="tab" data-settings-tab="properties" aria-controls="properties-settings" aria-selected="true">Default properties</button>
         <button id="templates-tab" type="button" role="tab" data-settings-tab="templates" aria-controls="templates-settings" aria-selected="false" tabindex="-1">Settings templates</button>
@@ -86,7 +90,7 @@
             </label>
             <div id="property-mode"></div><div id="property-fields" class="settings-fields"></div>
           </section>
-          <section id="templates-settings" role="tabpanel" aria-labelledby="templates-tab" hidden><p>Select the existing settings template used by each tool.</p><div id="template-fields" class="settings-fields"></div></section>
+          <section id="templates-settings" role="tabpanel" aria-labelledby="templates-tab" hidden><p>Select the existing settings template used by each tool.</p><p id="offline-warning" role="status" hidden>WanGP is offline. Model downloads are blocked until you go online.</p><div id="template-fields" class="settings-fields"></div></section>
         </div>
         <footer class="settings-footer"><span id="settings-status" role="status"></span><button id="save-settings" type="submit" disabled>Save settings</button></footer>
       </form>

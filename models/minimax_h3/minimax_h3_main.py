@@ -26,7 +26,7 @@ from .vae_upsampler import X2_VAE_FILE, X2_VAE_INT8_FILE, X2_VAE_VALUE
 
 
 from .constants import (AUDIO_VAE_FILE, LATENT_UPSCALER_FILE, LATENT_UPSCALER_FOLDER, TEXT_ENCODER_FOLDER, VIDEO_VAE_FILE, VIDEO_VAE_FP8MIX_FILE, VIDEO_VAE_INT8_FILE,  # noqa: F401 (also read from here)
-                        VIDEO_VAE_LIGHT_FILE, VIDEO_VAE_LIGHT_INT8_FILE, VIDEO_VAE_SOL_INT8_FILE)
+                        REFVSR_UPSAMPLER, VIDEO_VAE_LIGHT_FILE, VIDEO_VAE_LIGHT_INT8_FILE, VIDEO_VAE_SOL_INT8_FILE, LIVEVAE_ENCODER_FILE, LIVEVAE_INT8_FILE)
 VIDEO_VAE_SPLIT_INT8 = True  # comparison switch: the INT8 VAEs split their q / k / v projections too (decoder attention through the attention kit)
 VIDEO_VAE_ROWS_IN_PLACE = True  # comparison switch: the 16-bit VAEs keep their fused q / k / v rows in the checkpoint file (MMGP row views) instead of copying them apart at load
 ADALN_CURVE_DIM = 8
@@ -283,6 +283,9 @@ def _load_text_encoder(filename, dtype, distilled=False):
 
 
 def _load_video_vae(filename, qkv_splitting=True, upsampling=False, single_frame=False, image_decoder=False):
+    if filename == LIVEVAE_INT8_FILE:
+        from .livevae import H3LiveVAE
+        return H3LiveVAE(LIVEVAE_ENCODER_FILE, filename)
     lightvae = filename in (VIDEO_VAE_LIGHT_FILE, VIDEO_VAE_LIGHT_INT8_FILE)
     sol = filename == VIDEO_VAE_SOL_INT8_FILE
     qkv_splitting = qkv_splitting and not sol  # Sol's windows read the fused q / k / v projection
@@ -356,12 +359,13 @@ def _load_audio_vae(filename):
 
 
 def _load_latent_upscaler(filename):
+    refvsr = os.path.basename(filename) == REFVSR_UPSAMPLER
     filename = fl.locate_file(filename)
     previous_dtype = torch.get_default_dtype()
     try:
         torch.set_default_dtype(torch.bfloat16)
         with init_empty_weights(include_buffers=True):
-            upscaler = MiniMaxH3LatentUpscaler()
+            upscaler = MiniMaxH3LatentUpscaler(refvsr=refvsr)
     finally:
         torch.set_default_dtype(previous_dtype)
     offload.load_model_data(upscaler, filename, writable_tensors=False, default_dtype=torch.bfloat16)
@@ -383,7 +387,7 @@ def model_factory(model_filename, text_encoder_filename, qkv_splitting, dtype=to
                                     single_frame=bool(image_model), image_decoder=h3_image)
         audio_vae = None if image_model else _load_audio_vae(audio_vae_filename)
         # H3-Image samples one phase on its fixed grid: no latent upscaler
-        latent_upscaler = _load_latent_upscaler(latent_upscaler_filename) if fixed_prompt_filename is None and remake_mode is None and not h3_image else None
+        latent_upscaler = _load_latent_upscaler(latent_upscaler_filename) if latent_upscaler_filename is not None and fixed_prompt_filename is None and remake_mode is None and not h3_image else None
     else:
         text_encoder = shared_h3_pipeline.text_encoder
         video_vae = shared_h3_pipeline.vae

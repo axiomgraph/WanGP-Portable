@@ -14,7 +14,7 @@ import sys
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from fractions import Fraction
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 
 import cv2
@@ -56,7 +56,7 @@ NR_MODES = {
 }
 
 DEPTH_RESOLUTION_DIVISORS = {"full": 1, "half": 2, "quarter": 4}
-MOTION_VECTOR_METHODS = ("original", "raft")
+MOTION_VECTOR_METHODS = ("original", "standard", "raft")
 RAFT_ITERATIONS = 20
 _RAFT_MODELS = {}
 _DEPTH_MODELS = {}
@@ -90,9 +90,10 @@ def _raft_model(device: torch.device):
         model = RAFT(argparse.Namespace(small=False, mixed_precision=False, alternate_corr=False))
         weights = torch.load(fl.locate_file("flow/raft-things.pth"), map_location="cpu", weights_only=True)
         model.load_state_dict({name.removeprefix("module."): value for name, value in weights.items()})
-        _RAFT_MODELS[key] = model.eval()
+        model.eval()
         if device.type == "cuda":
             _offload_guide_model("DLSS Motion Vectors", model)
+        _RAFT_MODELS[key] = model
     return _RAFT_MODELS[key]
 
 
@@ -121,14 +122,15 @@ def _depth_model(device: torch.device):
         if variant == "da3_metric_large":
             from preprocessing.depth_anything_v3.depth import DepthV3VideoAnnotator
 
-            _DEPTH_MODELS[key] = DepthV3VideoAnnotator({"PRETRAINED_MODEL": fl.locate_file("depth/depth_anything_v3_metric_large_bf16.safetensors"), "MODEL_NAME": "da3metric-large", "PROCESS_RES": 0, "CHUNK_SIZE": 1, "CHUNK_OVERLAP": 8}, device=torch.device("cpu"))
+            annotator = DepthV3VideoAnnotator({"PRETRAINED_MODEL": fl.locate_file("depth/depth_anything_v3_metric_large_bf16.safetensors"), "MODEL_NAME": "da3metric-large", "PROCESS_RES": 0, "CHUNK_SIZE": 1, "CHUNK_OVERLAP": 8}, device=torch.device("cpu"))
         else:
             from preprocessing.depth_anything_v2.depth import DepthV2Annotator, gpu_dtype
 
             filename = f"depth/depth_anything_v2_{variant}.pth"
-            _DEPTH_MODELS[key] = DepthV2Annotator({"PRETRAINED_MODEL": fl.locate_file(filename), "MODEL_VARIANT": variant}, device=torch.device("cpu"), dtype=gpu_dtype(device))
+            annotator = DepthV2Annotator({"PRETRAINED_MODEL": fl.locate_file(filename), "MODEL_VARIANT": variant}, device=torch.device("cpu"), dtype=gpu_dtype(device))
         if device.type == "cuda":
-            _offload_guide_model(f"DLSS Depth ({variant})", _DEPTH_MODELS[key].model)
+            _offload_guide_model(f"DLSS Depth ({variant})", annotator.model)
+        _DEPTH_MODELS[key] = annotator
     return _DEPTH_MODELS[key]
 
 
@@ -322,7 +324,17 @@ class Worker:
             raise RuntimeError(f"DLSS worker exited with code {process.returncode}.\n{self.error()}")
 
 
-def _dis_flow():
+def stream_motion(config, parameters):
+    """Share the live motion policy between frame generation and rendering."""
+    mode = config["motion_vector"]
+    if mode == "original" and (parameters or {}).get("live_camera"):
+        return "realtime"
+    return mode
+
+
+def _dis_flow(fast=False):
+    if fast:
+        return cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
     flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
     flow.setUseSpatialPropagation(True)
     flow.setFinestScale(1)
@@ -351,7 +363,8 @@ class FlowGuides:
     def __init__(self, width: int, height: int, motion_vector: str):
         self.width, self.height = width, height
         self.use_raft = motion_vector == "raft"
-        scale = min(1.0, 640 / width)
+        self.fast = motion_vector == "realtime"
+        scale = min(0.5, 640 / max(width, height)) if self.fast else min(1.0, 640 / width)
         self.flow_width = max(64, round(width * scale / 2) * 2)
         self.flow_height = max(64, round(height * scale / 2) * 2)
         self.previous = None
@@ -360,16 +373,19 @@ class FlowGuides:
             self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
             self.flow = _raft_model(self.device)
         else:
-            self.flow = _dis_flow()
+            self.flow = _dis_flow(self.fast)
 
     def _small(self, rgba: np.ndarray) -> np.ndarray:
-        resized = cv2.resize(rgba, (self.flow_width, self.flow_height), interpolation=cv2.INTER_AREA)
+        resized = rgba if rgba.shape[:2] == (self.flow_height, self.flow_width) else cv2.resize(rgba, (self.flow_width, self.flow_height), interpolation=cv2.INTER_AREA)
         return resized if self.use_raft else cv2.cvtColor(resized, cv2.COLOR_RGBA2GRAY)
 
     def _dis(self, current: np.ndarray, previous: np.ndarray) -> np.ndarray:
-        flow = getattr(_dis_flows, "flow", None)
+        # A thread can serve several sessions and motion presets in turn.
+        key = "fast" if self.fast else "original"
+        flow = getattr(_dis_flows, key, None)
         if flow is None:
-            flow = _dis_flows.flow = _dis_flow()
+            flow = _dis_flow(self.fast)
+            setattr(_dis_flows, key, flow)
         return flow.calc(current, previous, None)
 
     def _pair(self, current: np.ndarray, previous: np.ndarray | None, estimate) -> tuple[np.ndarray, bool]:
@@ -382,10 +398,15 @@ class FlowGuides:
         if reset or duplicate:
             return self.zero, reset
         low_resolution_motion = estimate(current, previous)
-        motion = cv2.resize(low_resolution_motion, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
-        motion[..., 0] *= self.width / self.flow_width
-        motion[..., 1] *= self.height / self.flow_height
-        finite = np.isfinite(motion).all(axis=2)
+        motion = low_resolution_motion
+        if (self.width, self.height) != (self.flow_width, self.flow_height):
+            motion = cv2.resize(motion, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
+            motion[..., 0] *= self.width / self.flow_width
+            motion[..., 1] *= self.height / self.flow_height
+        finite = np.isfinite(motion)
+        if finite.all():
+            return np.ascontiguousarray(motion, dtype=np.float16), False
+        finite = finite.all(axis=2)
         motion[~finite] = 0
         reset = float(np.mean(finite)) < 0.98
         return (self.zero, reset) if reset else (np.ascontiguousarray(motion, dtype=np.float16), reset)
@@ -517,16 +538,24 @@ def validate_nr_dimensions(width: int, height: int, scale: float) -> str:
     return NeuralRenderingSession.output_size_error(_scaled_dimension(render_width, worker_scale), _scaled_dimension(render_height, worker_scale), scale)
 
 
-def _frame_to_rgba(sample: torch.Tensor, index: int, width: int | None = None, height: int | None = None) -> np.ndarray:
+def _convert_frames(frames: np.ndarray, code: int) -> np.ndarray:
+    """Pack or strip alpha in one OpenCV pass over a batch of uint8 frames."""
+    data = frames.reshape(-1, *frames.shape[-2:])
+    return cv2.cvtColor(data, code).reshape(*frames.shape[:3], -1)
+
+
+def _frame_to_rgba(sample: torch.Tensor, index: int, width: int | None = None, height: int | None = None, *, clean_grid=False) -> np.ndarray:
     channels = sample.shape[0]
     frame = sample[:, index].detach()
     if frame.dtype != torch.uint8:
         frame = frame.add(1).mul(127.5).clamp(0, 255).to(torch.uint8)
     data = frame.to(device="cpu").permute(1, 2, 0).contiguous().numpy()
+    if clean_grid:
+        data = _StableDetail.remove_grid(data)
     source_height, source_width = data.shape[:2]
     width, height = width or source_width, height or source_height
-    if channels == 4 and (width, height) == (source_width, source_height):
-        return data
+    if (width, height) == (source_width, source_height):
+        return data if channels == 4 else cv2.cvtColor(data, cv2.COLOR_RGB2RGBA)
     rgba = np.empty((height, width, 4), dtype=np.uint8)
     rgba[:source_height, :source_width, :channels] = data
     if channels == 3:
@@ -696,6 +725,94 @@ def _close_idle_streams():
         stream.close(abort=True)
 
 
+class _StableDetail:
+    """Reduce decoder grids before enlargement and stationary shimmer afterwards."""
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.source = self.previous = None
+
+    @staticmethod
+    def remove_grid(source):
+        # A two- or four-pixel pattern in the decoded RGB would be enlarged along
+        # with the features. Estimate the recurring part of the detail separately
+        # at each position in a 4x4 cell, before padding or estimating motion.
+        height, width = source.shape[:2]
+        if height < 44 or width < 44 or height % 4 or width % 4:
+            return source
+        rgb = source[..., :3].astype(np.float32)
+        detail = cv2.GaussianBlur(rgb, (5, 5), 1.)
+        cv2.subtract(rgb, detail, dst=detail)
+        # Strong edges should neither determine the estimate nor be softened.
+        quiet = cv2.inRange(detail, (-8.,) * 3, (8.,) * 3)
+        np.clip(detail, -3., 3., out=detail)
+        detail = cv2.copyTo(detail, quiet)
+        for row in range(4):
+            # The 12 channels are four consecutive RGB pixels. Average each
+            # channel only with pixels a multiple of four rows and columns away.
+            lattice = detail[row::4].reshape(height // 4, width // 4, 12)
+            cv2.boxFilter(lattice, -1, (11, 11), dst=lattice)
+        # Compensate for the part of the pattern retained by the Gaussian.
+        detail *= 1.3
+        corrected = source[..., :3].copy()
+        cv2.subtract(rgb, detail, dst=corrected, mask=quiet, dtype=cv2.CV_8U)
+        if source.shape[2] == 3:
+            return corrected
+        result = source.copy()
+        result[..., :3] = corrected
+        return result
+
+    def apply(self, source, frame, reset):
+        if self.previous is not None and not reset:
+            # Compare the source as well as the render. Expand moving regions by one native
+            # pixel to leave the outline of the mouth, eyes and other moving detail alone.
+            low, high = (0, 0, 0, 0), (6, 6, 6, 255)
+            still = cv2.inRange(cv2.absdiff(source, self.source), low, high)
+            cv2.erode(still, None, dst=still)
+            still = cv2.resize(still, (frame.shape[1], frame.shape[0]), interpolation=cv2.INTER_NEAREST)
+            close = cv2.inRange(cv2.absdiff(frame, self.previous), low, high)
+            cv2.bitwise_and(still, close, dst=still)
+            # Limit any correction to five levels out of 255, even after a long static shot.
+            cv2.copyTo(cv2.addWeighted(self.previous, .78, frame, .22, 0.), still, frame)
+        if self.previous is None:
+            # Keep one frame, even when source is a view into an entire input batch.
+            self.source = source.copy()
+            self.previous = frame.copy()
+        else:
+            np.copyto(self.source, source)
+            np.copyto(self.previous, frame)
+
+
+class OpeningNeuralRenderStream:
+    """Open a live, CPU-guided worker while the model prepares its first frames.
+    The existing upsampling queue waits for it before processing frame zero."""
+    frame_multiplier = 1
+
+    def __init__(self, width, height, scale, **options):
+        self.output_width, self.output_height = _nr_canvas_size(width, height, scale)[:2]
+        self.closed = False
+        self.opening = _pool().submit(NeuralRenderStream, width, height, scale, **options)
+
+    def warmup(self):
+        # This path has no depth model. Check failures already available.
+        if self.opening.done():
+            self.opening.result()
+
+    def process_frames(self, frames, emit=None):
+        return self.opening.result().process_frames(frames, emit=emit)
+
+    def restart(self):
+        self.opening.result().restart()
+
+    def release(self):
+        if self.closed:
+            return
+        self.closed = True
+        if not self.opening.cancel() and self.opening.exception() is None:
+            self.opening.result().release()
+
+
 class NeuralRenderStream:
     """A DLSS 5 Neural Rendering session for frames that come a chunk at a time (a video, a live generation): the worker set up once, the
     motion and depth guides keeping their history from one chunk to the next. Each chunk: the motion of its frame pairs in parallel
@@ -707,7 +824,7 @@ class NeuralRenderStream:
     OPEN_FRAMES = 1 << 20  # the frames an open-ended stream sets the worker up for
 
     def __init__(self, width: int, height: int, scale: float, *, depth_resolution: str, motion_vector: str, intensity: float = 1.0, frames: int | None = None, still_image: bool = False,
-                 estimate_depth: bool = True):
+                 estimate_depth: bool = True, stabilize: bool = False):
         require_runtime(temporal=False)
         self.width, self.height, self.frames, self.still_image = width, height, frames, still_image
         self.output_width, self.output_height, render_width, render_height, worker_scale = _nr_canvas_size(width, height, scale)
@@ -719,21 +836,44 @@ class NeuralRenderStream:
         self.depth = DepthGuides(self.session.render_width, self.session.render_height, depth_resolution) if USE_DEPTH_GUIDE and estimate_depth else None
         self.flat_depth = np.zeros((self.session.render_height, self.session.render_width), dtype=np.float32) if USE_DEPTH_GUIDE and not estimate_depth else None
         self.index, self.closed = 0, False
+        self.stabilizer = _StableDetail() if stabilize and not still_image else None
+        self.pipeline_safe = self.depth is None and self.flow is not None and not self.flow.use_raft
 
     def restart(self):
         """The next frames start a new video: no history kept from the previous ones (the worker stays set up)."""
         if self.flow is not None:
             self.flow.previous = None
+        if self.stabilizer is not None:
+            self.stabilizer.clear()
 
-    def process(self, sample: torch.Tensor, *, abort_callback=None, progress_callback=None, output: np.ndarray | None = None, emit=None) -> np.ndarray | None:
+    def prepare_frames(self, frames):
+        """On the producer thread, queue CPU motion for the next chunk in stream order."""
+        if self.stabilizer is not None or frames.shape[1:3] != (self.session.render_height, self.session.render_width):
+            return partial(self.process_frames, frames)
+        render = list(_convert_frames(frames, cv2.COLOR_RGB2RGBA))
+        return partial(self.process_frames, frames, prepared=(render, self.flow.start_many(render)))
+
+    def process(self, sample: torch.Tensor, *, abort_callback=None, progress_callback=None, output: np.ndarray | None = None, emit=None, prepared=None) -> np.ndarray | None:
         """The rendered frames (frames, height, width, 4) uint8 of sample [3|4, frames, height, width] (uint8, or [-1, 1]), the next frames
         of the stream; None when aborted (the stream is then closed)."""
         session = self.session
         channels, frame_count = sample.shape[0], sample.shape[1]
-        render = list(_pool().map(lambda index: _frame_to_rgba(sample, index, session.render_width, session.render_height), range(frame_count)))
+        if prepared is None:
+            render = list(_pool().map(lambda index: _frame_to_rgba(sample, index, session.render_width, session.render_height,
+                                                                  clean_grid=self.stabilizer is not None), range(frame_count)))
+            pending = None
+        else:
+            render, pending = prepared
         if self.still_image:
             guides = [(self.zero_motion, True)] * frame_count
             depths = self.depth.process_many(render, [True] * frame_count) if self.depth is not None else [self.flat_depth] * frame_count
+        elif self.pipeline_safe:
+            # Start rendering as soon as the first pair is ready. Flat depth
+            # doesn't depend on the scene cuts of the remaining frames.
+            if pending is None:
+                pending = self.flow.start_many(render)
+            guides = [None] * frame_count
+            depths = [self.flat_depth] * frame_count
         else:
             motions = _pool().submit(self.flow.process_many, render)  # (CPU) while the depth model runs (GPU)
             disparities = self.depth.infer_many(render) if self.depth is not None and self.depth.variant != "da3_metric_large" else None
@@ -753,9 +893,12 @@ class NeuralRenderStream:
                 for offset in range(frame_count):
                     if stop.is_set():
                         return
+                    if pending is not None:
+                        guides[offset] = pending[offset].result()
                     session.send_frame(first + offset, render[offset], guides[offset][0], guides[offset][1], depth=depths[offset])
-            except Exception as error:  # the worker stopped: its reply says why (receive_frame)
+            except BaseException as error:
                 failure.append(error)
+                session.close(abort=True)  # unblock receive_frame if a guide failed
         sender = threading.Thread(target=send, name="DLSS frames", daemon=True)
         sender.start()
         try:
@@ -765,6 +908,8 @@ class NeuralRenderStream:
                     self.close(abort=True)
                     return None
                 processed = session.receive_frame(first + offset, output[offset] if work is None else work)
+                if self.stabilizer is not None:
+                    self.stabilizer.apply(render[offset], processed, guides[offset][1])
                 if channels == 4:
                     processed[..., 3] = cv2.resize(render[offset][..., 3], (session.output_width, session.output_height), interpolation=cv2.INTER_LANCZOS4)
                 if work is not None:
@@ -776,6 +921,8 @@ class NeuralRenderStream:
         except BaseException:
             stop.set()
             self.close(abort=True)
+            if failure:
+                raise failure[0]
             raise
         finally:
             sender.join()
@@ -798,11 +945,12 @@ class NeuralRenderStream:
         if self.depth is not None and self.depth.variant != "da3_metric_large":
             self.depth.infer_many([np.zeros((self.session.render_height, self.session.render_width, 4), dtype=np.uint8)])
 
-    def process_frames(self, frames: np.ndarray, emit=None) -> np.ndarray | None:
+    def process_frames(self, frames: np.ndarray, emit=None, *, prepared=None) -> np.ndarray | None:
         """The rendered frames (count, height, width, 3) uint8 of the next frames (count, height, width, 3) uint8 of the stream; emit:
         emit(frames) receives them as they are rendered (then nothing is returned but the frame count)."""
-        output = self.process(torch.from_numpy(frames).permute(3, 0, 1, 2), emit=None if emit is None else lambda piece: emit(np.ascontiguousarray(piece[..., :3])))
-        return None if output is None else len(output) if emit is not None else np.ascontiguousarray(output[..., :3])
+        output = self.process(torch.from_numpy(frames).permute(3, 0, 1, 2), prepared=prepared,
+                              emit=None if emit is None else lambda piece: emit(_convert_frames(piece, cv2.COLOR_RGBA2RGB)))
+        return None if output is None else len(output) if emit is not None else _convert_frames(output, cv2.COLOR_RGBA2RGB)
 
     def release(self):
         try:
@@ -887,6 +1035,7 @@ class FrameGenerationStream:
         self.width, self.height, self.fps, self.scale, self.frames = width, height, fps, scale, frames
         self.session = FrameGenerationSession(width, height, frames or self.OPEN_FRAMES, scale - 1)
         self.flow = FlowGuides(width, height, motion_vector)
+        self.pipeline_safe = not self.flow.use_raft
         self.index, self.start, self.last, self.closed = 0, 0, None, False
 
     def restart(self):
@@ -911,8 +1060,9 @@ class FrameGenerationStream:
                         return
                     index, (motion, reset) = first + offset, guides[offset].result()
                     session.send_frame(index, frames[offset], motion, Fraction(index, 1) / Fraction(str(self.fps)), reset)
-            except Exception as error:
+            except BaseException as error:
                 failure.append(error)
+                session.close(abort=True)
         sender = threading.Thread(target=send, name="DLSS frames", daemon=True)
         sender.start()
         try:
@@ -941,6 +1091,8 @@ class FrameGenerationStream:
         except BaseException:
             stop.set()
             self.close(abort=True)
+            if failure:
+                raise failure[0]
             raise
         finally:
             sender.join()
@@ -974,10 +1126,9 @@ class FrameGenerationStream:
         """The output frames (height, width, 3) uint8 of the next frames (count, height, width, 3) uint8 of the stream: each one after the
         stream's first preceded by the frames generated before it; emit: emit(frames) receives them as they are made (then nothing is
         returned but the frame count)."""
-        rgba = np.empty(frames.shape[:3] + (4,), dtype=np.uint8)
-        rgba[..., :3], rgba[..., 3] = frames, 255
-        output = self.process(list(rgba), emit=None if emit is None else lambda piece: emit(np.ascontiguousarray(piece[..., :3])))
-        return None if output is None else len(output) if emit is not None else np.ascontiguousarray(output[..., :3])
+        rgba = _convert_frames(frames, cv2.COLOR_RGB2RGBA)
+        output = self.process(list(rgba), emit=None if emit is None else lambda piece: emit(_convert_frames(piece, cv2.COLOR_RGBA2RGB)))
+        return None if output is None else len(output) if emit is not None else _convert_frames(output, cv2.COLOR_RGBA2RGB)
 
     def release(self):
         try:

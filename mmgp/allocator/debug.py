@@ -27,7 +27,7 @@ stack, when a chunk gets two owners, with the chunk's history and the pools (the
 thread, stream and stack for allocations of exactly these sizes (4325376 bytes: a cuBLAS workspace). chunk_report(tensor) writes what the allocator knows of a tensor's
 chunk, at the moment damage is seen; pools_report(label) lists the pools and their live blocks. Off, each event costs one relaxed load.
 
-Command line: python -m mmgp.allocator.debug summary report.json | diff before.json after.json"""
+Command line: python -m mmgp.allocator.debug summary report.json | diff before.json after.json | idle vram_debug [--min-mib 32]"""
 import contextlib
 import ctypes
 import json
@@ -42,6 +42,7 @@ import torch
 from tqdm import tqdm
 
 from . import events as _events
+from . import idle_graphs
 
 KINDS = ("chunk range", "small pool", "mid-size pool", "spilled", "graph pool", "driver spill")
 GB, MB = 2 ** 30, 2 ** 20
@@ -59,6 +60,7 @@ class _Header(ctypes.Structure):
 _ORIGIN = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_size_t, ctypes.c_int)
 _local = threading.local()
 _rec = None  # the recording in progress
+_monitor = None  # peaks only, when offload diagnostics run without the full VRAM debugger
 
 
 class _Recording:
@@ -70,11 +72,13 @@ class _Recording:
         self.last_stack = 0.0
         self.origin_ids, self.origin_keys = {}, []  # (module, tag, stack id) <-> origin id
         self.stack_ids, self.stack_frames = {}, []  # raw frames <-> stack id
+        self.pooled_fallbacks = {}  # stack id -> why the stage used ordinary memory
         self.phase_ids, self.phase_names = {}, []
         self.phase = None
         self.tags_by_seq = {}
         self.module_names = {}  # id(module) -> path
         self.named_models = set()
+        self.graph_owners = {}  # main pools only, including those released before the report
         self.patched = []
         self.t0 = 0.0  # the library's recording clock starts with start()
         self.event_cursor = self.release_cursor = 0  # the MMGP events (events.py) and releases already reported
@@ -109,7 +113,7 @@ def _library():
 
 
 def _origin(size, device):  # called by the allocator for each allocation of the threshold and more
-    rec = _rec
+    rec = _rec or _monitor
     if rec is None:
         return -1
     try:
@@ -120,14 +124,19 @@ def _origin(size, device):  # called by the allocator for each allocation of the
             if now - rec.last_stack >= rec.stack_interval:
                 rec.last_stack = now
                 frame, frames = sys._getframe().f_back, []
-                while frame is not None:
+                while frame is not None and (rec is _rec or len(frames) < 40):
                     frames.append((frame.f_code, frame.f_lineno))
                     frame = frame.f_back
+                del frame
                 frames = tuple(frames)
-                stack_id = rec.stack_ids.get(frames)
+                reason = getattr(_local, "pooled_fallback", None)
+                stack_key = frames if reason is None else (frames, reason)
+                stack_id = rec.stack_ids.get(stack_key)
                 if stack_id is None:
-                    stack_id = rec.stack_ids[frames] = len(rec.stack_frames)
+                    stack_id = rec.stack_ids[stack_key] = len(rec.stack_frames)
                     rec.stack_frames.append(frames)
+                    if reason is not None:
+                        rec.pooled_fallbacks[stack_id] = reason
         key = (modules[-1] if modules else "", tags[-1] if tags else "", stack_id)
         origin = rec.origin_ids.get(key)
         if origin is None:
@@ -196,7 +205,7 @@ def _watch_mmgp(rec):  # a phase per model that mmgp's offload loads to the GPU,
 
         def wrapped(self, model_id, *args, _original=original, **kwargs):
             if model_id != rec.phase:
-                if model_id not in rec.named_models and model_id in self.models:
+                if rec is _rec and model_id not in rec.named_models and model_id in self.models:
                     name_models({model_id: self.models[model_id]})
                 mark(model_id)
             return _original(self, model_id, *args, **kwargs)
@@ -249,10 +258,29 @@ def pools_report(label, path=None):
     _library().vmm_chunk_log_pools(_device(), os.fsencode(path or _chunk_log[1]), label.encode())
 
 
+def watch_graphs():
+    """Keep the VMM peaks for diagnostics without module hooks, tensor tags or the events log."""
+    global _monitor
+    from . import active as allocator
+    if _rec is not None or _monitor is not None or allocator != "vmm" or not hasattr(_library(), "vmm_debug_heaps"):
+        return
+    rec = _Recording(16, True, 0)
+    _watch_mmgp(rec)
+    _monitor = rec
+    _library().vmm_debug_start(rec.threshold, _origin_callback)
+    mark("start")
+
+
+def graph_pool(pool, name):
+    rec = _rec or _monitor
+    if rec is not None and pool is not None:
+        rec.graph_owners[tuple(pool)] = name
+
+
 def start(min_mb=16, stacks=True, max_stacks_per_s=0, watch_mmgp=True):
     """Starts recording the allocations of min_mb or more (a new recording if one is in progress)."""
     global _rec
-    if _rec is not None:
+    if _rec is not None or _monitor is not None:
         stop()
     lib = _library()
     rec = _Recording(min_mb, stacks, max_stacks_per_s)
@@ -269,21 +297,37 @@ def start(min_mb=16, stacks=True, max_stacks_per_s=0, watch_mmgp=True):
 
 
 def stop():
-    global _rec
-    rec = _rec
+    global _rec, _monitor
+    rec = _rec or _monitor
     if rec is None:
         return
     _library().vmm_debug_stop()
-    _rec = None
-    _release_module_hooks()
+    if _rec is not None:
+        _release_module_hooks()
+        _events.stop()
+        del torch.Tensor._allocator_tag
+    _rec = _monitor = None
     for owner, attribute, original in rec.patched:
         setattr(owner, attribute, original)
-    _events.stop()
-    del torch.Tensor._allocator_tag
 
 
 def active():
     return _rec is not None
+
+
+def watching_graphs():
+    return _rec is not None or _monitor is not None
+
+
+@contextlib.contextmanager
+def pooled_fallback(reason):
+    """Keep the decision with the allocations it affected, independently of user tags."""
+    previous = getattr(_local, "pooled_fallback", None)
+    _local.pooled_fallback = reason
+    try:
+        yield
+    finally:
+        _local.pooled_fallback = previous
 
 
 _RANGE_COUNTERS = ("created", "created_bytes", "reserve_us", "reused", "released", "unmapped", "unmap_us")
@@ -306,10 +350,11 @@ def _range_marks(rec):
 
 def mark(name):
     """The allocations that follow count for the peak of phase `name` (a phase seen before continues its peak)."""
-    rec = _rec
+    rec = _rec or _monitor
     if rec is None:
         return
-    _range_marks(rec)
+    if rec is _rec:
+        _range_marks(rec)
     if name not in rec.phase_ids:
         rec.phase_ids[name] = len(rec.phase_names)
         rec.phase_names.append(name)
@@ -351,6 +396,7 @@ def reset():
     lib = _library()
     lib.vmm_debug_reset()
     lib.vmm_reset_peaks(_device())
+    rec.graph_owners.clear()
     rec.phase = None
     rec.ranges, rec.ranges_at = {}, None
     mark("start")
@@ -382,6 +428,11 @@ def _heaps(phase, reserved):
     for index in range(count):
         row = dict(zip(fields, buffer[index * len(fields):(index + 1) * len(fields)]))
         row["kind"] = ("ordinary", "graph", "driver small", "driver mid")[row["kind"]]
+        if row["kind"] == "graph" and not row["reserved"]:
+            # A suspended pool retains its addresses and block layout, but contributes no physical VRAM.
+            continue
+        if row["kind"] == "graph":
+            row["owner"] = (_rec or _monitor).graph_owners.get((row["pool_first"], row["pool_second"]))
         row["occupied_chunk_slack"] = row["reserved"] - row["unused"] - row["occupied_blocks"] if row["kind"] in ("ordinary", "graph") else None
         result.append(row)
     return result
@@ -406,7 +457,8 @@ _WEIGHT_LOADERS = {"to_gpu", "_take_slot", "_move_block", "copy_block", "cpu_to_
 
 
 def _where(rec, stack_id):  # the innermost frame of the application's own code, or mmgp's when it loads model weights
-    if stack_id < 0:
+    # Native worker threads can record an allocation without a Python caller.
+    if stack_id < 0 or not rec.stack_frames[stack_id]:
         return ""
     for code, line in rec.stack_frames[stack_id]:  # library frames may come first (e.g. PyTorch's default device mode)
         if code.co_name in _WEIGHT_LOADERS and code.co_filename.endswith(os.path.join("mmgp", "offload.py")):
@@ -420,7 +472,7 @@ def _normalized(module):
     return re.sub(r"\.\d+(?=\.|/|$)", ".*", module)
 
 
-def _groups(rec, entries, now):  # entries grouped by origin, the largest first
+def _groups(rec, entries, now, alive=None):  # entries grouped by origin, the largest first
     groups = {}
     for entry in entries:
         module, region, stack_id = rec.origin_keys[entry.origin] if 0 <= entry.origin < len(rec.origin_keys) else ("", "", -1)
@@ -430,10 +482,17 @@ def _groups(rec, entries, now):  # entries grouped by origin, the largest first
         if group is None:
             group = groups[key] = {"mb": 0.0, "count": 0, "sizes_mb": [], "module": key[0], "tag": region, "tensor_tag": name, "stack": stack_id,
                                    "where": _where(rec, stack_id), "kinds": set(), "age_ms": [], "modules": set()}
+            if stack_id in rec.pooled_fallbacks:
+                group["pooled_reason"] = rec.pooled_fallbacks[stack_id]
         group["mb"] += entry.size / MB
         group["count"] += 1
         group["sizes_mb"].append(round(entry.size / MB, 1))
         group["kinds"].add(KINDS[entry.kind])
+        if alive is not None:
+            # Sequence numbers survive address reuse. Exclude persistent allocations even
+            # when a temporary of the same size came from precisely the same line.
+            if entry.kind == 0 and entry.seq not in alive:
+                group["released_ordinary_bytes"] = group.get("released_ordinary_bytes", 0) + entry.size
         group["age_ms"].append(round((now - entry.time) * 1000, 1))
         if len(group["modules"]) < 4:
             group["modules"].add(module)
@@ -447,14 +506,76 @@ def _groups(rec, entries, now):  # entries grouped by origin, the largest first
     return result
 
 
-def _phase_report(rec, header, entries, name, reserved=False):
+def _phase_report(rec, header, entries, name, alive, reserved=False):
     large = sum(entry.size for entry in entries)
     return {"name": name, "allocated_gb": round(header.allocated / GB, 3), "reserved_gb": round(header.reserved / GB, 3), "spilled_gb": round(header.spilled / GB, 3),
             "large_gb": round(large / GB, 3), "smaller_gb": round((header.allocated - large) / GB, 3), "time_s": round(header.time, 3),
             "request_mb": round(header.request / MB, 1) if header.request else None,
             "reserved_detail_gb": {key: round(getattr(header, key) / GB, 3) for key in ("chunks", "small_pool", "mid_pool", "graph_pools", "cached_ranges", "spare", "small_cached")},
             "allocated_bytes": header.allocated, "reserved_bytes": header.reserved,
-            "heaps": _heaps(-1 if header.request else header.phase, reserved) if header.time > 0 else [], "groups": _groups(rec, entries, header.time)}
+            "heaps": _heaps(-1 if header.request else header.phase, reserved) if header.time > 0 else [], "groups": _groups(rec, entries, header.time, alive)}
+
+
+def _live_entries():
+    lib = _library()
+    count = lib.vmm_debug_live(_device(), None, 0)
+    buffer = (_Entry * count)()
+    return buffer[:min(count, lib.vmm_debug_live(_device(), buffer, count))]
+
+
+def allocation_sites(pointers, *, stacks=False):
+    """Origins of live allocations recorded by the VRAM debugger. Never retain a tensor or a frame."""
+    rec = _rec or (_monitor if stacks else None)
+    if rec is None or not pointers:
+        return {}
+    sites = {}
+    for entry in _live_entries():
+        if entry.ptr in pointers and 0 <= entry.origin < len(rec.origin_keys):
+            module, region, stack = rec.origin_keys[entry.origin]
+            sites[entry.ptr] = {"module": module, "tag": region, "where": _where(rec, stack)}
+            if stacks and stack >= 0:
+                sites[entry.ptr]["stack"] = [_frame_text(code, line) for code, line in rec.stack_frames[stack][:40]]
+            if len(sites) == len(pointers):
+                break
+    return sites
+
+
+def _peaks(rec):
+    # Standalone allocator recordings need no model or graph imports.
+    for manager in list(getattr(sys.modules.get("mmgp.cuda_graphs"), "_managers", ())):
+        graph_pool(manager.pool, manager.name)
+    lib = _library()
+    live = _live_entries()
+    alive = {entry.seq for entry in live}
+    phase_ids = (ctypes.c_int64 * 1024)()
+    phases, reserved_peaks = [], []
+    for phase in phase_ids[:lib.vmm_debug_phases(_device(), phase_ids, 1024)]:
+        header, entries = _snapshot(phase)
+        name = rec.phase_names[phase] if phase < len(rec.phase_names) else str(phase)
+        phases.append(_phase_report(rec, header, entries, name, alive))
+        if hasattr(lib, "vmm_debug_heaps"):
+            header, entries = _snapshot(phase, reserved=True)
+            if header.time > 0:
+                reserved_peaks.append(_phase_report(rec, header, entries, name, alive, reserved=True))
+    header, entries = _snapshot(-1)
+    oom = _phase_report(rec, header, entries, rec.phase_names[header.phase] if header.phase < len(rec.phase_names) else "", alive) if header.time > 0 else None
+    return phases, reserved_peaks, oom, live
+
+
+def graph_overlap():
+    """Current diagnostic interval. Consume only our own peaks, never a user's debug recording or allocator counters."""
+    rec = _rec or _monitor
+    if rec is None:
+        return None
+    phases, reserved, oom, _ = _peaks(rec)
+    if rec is _monitor:
+        _library().vmm_debug_reset()
+        rec.graph_owners.clear()
+        mark("start")
+    used = {g["stack"] for p in phases + reserved + ([oom] if oom else []) for g in p["groups"]
+            if g.get("released_ordinary_bytes") and g["stack"] >= 0}
+    stacks = {str(i): [_frame_text(code, line) for code, line in rec.stack_frames[i][:40]] for i in used}
+    return idle_graphs.candidates(dict(phases=phases, reserved_peaks=reserved, out_of_memory=oom, stacks=stacks))
 
 
 def report(path=None):
@@ -463,20 +584,7 @@ def report(path=None):
     if rec is None:
         raise RuntimeError("No VRAM debug recording in progress: debug.start() first.")
     lib = _library()
-    phase_ids = (ctypes.c_int64 * 1024)()
-    phases, reserved_peaks = [], []
-    for phase in phase_ids[:lib.vmm_debug_phases(_device(), phase_ids, 1024)]:
-        header, entries = _snapshot(phase)
-        phases.append(_phase_report(rec, header, entries, rec.phase_names[phase] if phase < len(rec.phase_names) else str(phase)))
-        if hasattr(lib, "vmm_debug_heaps"):
-            header, entries = _snapshot(phase, reserved=True)
-            if header.time > 0:
-                reserved_peaks.append(_phase_report(rec, header, entries, rec.phase_names[phase] if phase < len(rec.phase_names) else str(phase), reserved=True))
-    header, entries = _snapshot(-1)
-    oom = _phase_report(rec, header, entries, rec.phase_names[header.phase] if header.phase < len(rec.phase_names) else "") if header.time > 0 else None
-    count = lib.vmm_debug_live(_device(), None, 0)
-    buffer = (_Entry * count)()
-    live_entries = list(buffer[:min(count, lib.vmm_debug_live(_device(), buffer, count))])
+    phases, reserved_peaks, oom, live_entries = _peaks(rec)
     totals = (ctypes.c_int64 * (6 * 65536))()
     merged = {}  # the origins of the same module path (all blocks) and allocation site together
     for row in range(min(65536, lib.vmm_debug_origins(_device(), totals, 65536))):
@@ -517,6 +625,7 @@ def report(path=None):
     result = {"created": time.strftime("%Y-%m-%d %H:%M:%S"), "threshold_mb": rec.min_mb, "allocator": allocator, "address_ranges": ranges, "phases": phases, "reserved_peaks": reserved_peaks, "out_of_memory": oom, "live_now": live, "origins": origins[:200],
               "releases": releases, "events": _events.as_json(entries, rec.t0),
               "stacks": {str(stack_id): [_frame_text(code, line) for code, line in rec.stack_frames[stack_id][:40]] for stack_id in sorted(used) if stack_id >= 0}}
+    result["idle_graphs"] = idle_graphs.candidates(result)
     if path:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         with open(path, "w", encoding="utf-8") as writer:
@@ -609,6 +718,9 @@ def summary(result):
                     + (f"**{release['vram_still_held_gb']:.2f} GiB of recorded VRAM still held by their modules**:\n\n{_table(release['groups'], 15)}\n\n" if release["groups"]
                        else "no recorded VRAM left by their modules.\n\n"))
     text.extend(_coverage_warnings(result))
+    lines, _ = idle_graphs.describe(result.get("idle_graphs", ()))
+    if lines:
+        text.append("\n".join(lines) + "\n")
     if result.get("address_ranges"):
         text.append(_ranges_summary(result["address_ranges"]))
     for phase in result["phases"]:
@@ -667,14 +779,33 @@ def diff(before, after):
 
 
 def _main(argv):
-    if len(argv) == 2 and argv[0] == "summary":
+    if len(argv) >= 2 and argv[0] == "idle":
+        from pathlib import Path
+        import argparse
+        parser = argparse.ArgumentParser(description="Review ordinary eager allocations beside idle CUDA graph memory.")
+        parser.add_argument("reports", nargs="+", type=Path, help="VRAM debug JSON files or vram_debug directories")
+        parser.add_argument("--min-mib", type=float, default=idle_graphs.MIN_MIB, help="minimum simultaneous overlap in MiB")
+        args = parser.parse_args(argv[1:])
+        for item in args.reports:
+            for path in sorted(item.glob("*.json")) if item.is_dir() else [item]:
+                with path.open(encoding="utf-8") as reader:
+                    result = json.load(reader)
+                if "idle_graphs" not in result:
+                    print(f"{path.name}  Missing graph ownership or allocation lifetimes. Record again with --vram-debug 16.")
+                    continue
+                if result["idle_graphs"] is None:
+                    print(f"{path.name}  No matching MMGP main graph pool at the recorded peaks.")
+                    continue
+                _, flags = idle_graphs.describe(idle_graphs.candidates(result, args.min_mib))
+                print(f"{path.name}  " + ("\n  ".join(flags) if flags else f"No qualifying overlap at the recorded peaks (minimum {args.min_mib:g} MiB)."))
+    elif len(argv) == 2 and argv[0] == "summary":
         with open(argv[1], encoding="utf-8") as reader:
             print(summary(json.load(reader)))
     elif len(argv) == 3 and argv[0] == "diff":
         with open(argv[1], encoding="utf-8") as first, open(argv[2], encoding="utf-8") as second:
             print(diff(json.load(first), json.load(second)))
     else:
-        print("usage: python -m mmgp.allocator.debug summary report.json | diff before.json after.json")
+        print("usage: python -m mmgp.allocator.debug summary report.json | diff before.json after.json | idle report.json|vram_debug [--min-mib 32]")
 
 
 if __name__ == "__main__":

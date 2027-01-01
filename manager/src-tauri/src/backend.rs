@@ -7,7 +7,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{ChildStdin, Command, Stdio},
-    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock},
     thread, time::Duration,
 };
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindow};
@@ -16,7 +16,12 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Action { Hardware, CondaEnvironments, DetectInstallation, ManagerUpdate, LatestVersions, Catalog, Sources, Register, Inspect, Preview, Apply, Recover, Versions, RemoveVersion, Launch, Demo }
+enum Action { Hardware, CondaEnvironments, DetectInstallation, ManagerUpdate, LatestVersions, Catalog, Sources, Register, Inspect, Preview, Apply, Recover, Versions, SetRetention, EnvironmentUsage, ManagerStorage, RemoveVersion, Launch, Demo }
+
+fn uses_storage(action: &Action) -> bool {
+    matches!(action, Action::Register | Action::Preview | Action::Apply | Action::Recover | Action::SetRetention
+        | Action::EnvironmentUsage | Action::ManagerStorage | Action::RemoveVersion)
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -37,6 +42,39 @@ impl Default for LaunchOptions {
 #[serde(rename_all = "lowercase")]
 enum AppWindowMode { #[default] Windowed, Maximized, Fullscreen }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Appearance { #[default] System, Light, Dark }
+
+impl Appearance {
+    fn native(self) -> Option<tauri::Theme> {
+        match self {
+            Self::System => None,
+            Self::Light => Some(tauri::Theme::Light),
+            Self::Dark => Some(tauri::Theme::Dark),
+        }
+    }
+
+    fn background(self) -> tauri::webview::Color {
+        match self {
+            Self::Dark => tauri::webview::Color(17, 21, 31, 255),
+            _ => tauri::webview::Color(246, 247, 251, 255),
+        }
+    }
+
+    // Gradio follows the browser's color scheme when __theme is absent.
+    fn apply_to_page(self, url: &mut tauri::Url) {
+        if url.query_pairs().any(|(key, _)| key == "__theme") {
+            let other: Vec<_> = url.query_pairs().into_owned().filter(|(key, _)| key != "__theme").collect();
+            url.set_query(None);
+            if !other.is_empty() { url.query_pairs_mut().extend_pairs(other); }
+        }
+        if self != Self::System {
+            url.query_pairs_mut().append_pair("__theme", if self == Self::Dark { "dark" } else { "light" });
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Preferences {
     schema_version: u32,
@@ -49,16 +87,35 @@ struct Preferences {
     authentication_secret: Option<Vec<u8>>,
     #[serde(default)]
     app_window_mode: AppWindowMode,
+    #[serde(default)]
+    theme: Appearance,
+    #[serde(default = "enabled_by_default")]
+    theme_in_browser: bool,
+    #[serde(default = "enabled_by_default")]
+    check_updates_on_startup: bool,
     /// The App window's web engine draws without the graphics card, leaving its memory to WanGP.
     #[serde(default)]
     app_without_gpu: bool,
+    #[serde(default = "enabled_by_default")]
+    update_kernel_wheels: bool,
+    #[serde(default)]
+    restore_modified_on_repair: bool,
     /// The project page was opened from Manager: each launch tells WanGP, which then no longer asks for a star.
     /// Also set by an answer to the star card of the first 0.1.16 files, either way, so that nobody is asked again.
     #[serde(default, alias = "star_prompt_answered")]
     github_opened: bool,
 }
+fn enabled_by_default() -> bool { true }
 impl Default for Preferences {
-    fn default() -> Self { Self { schema_version: 1, installations: vec![], selected: None, port: 7860, launch_options: LaunchOptions::default(), authentication_secret: None, app_window_mode: AppWindowMode::default(), app_without_gpu: false, github_opened: false } }
+    fn default() -> Self {
+        Self {
+            schema_version: 1, installations: vec![], selected: None, port: 7860,
+            launch_options: LaunchOptions::default(), authentication_secret: None,
+            app_window_mode: AppWindowMode::default(), app_without_gpu: false,
+            theme: Appearance::System, theme_in_browser: true, check_updates_on_startup: true,
+            update_kernel_wheels: true, restore_modified_on_repair: false, github_opened: false,
+        }
+    }
 }
 const PROJECT_PAGE: &str = "https://github.com/deepbeepmeep/WanGP";
 /// WebView2 fixes its browser arguments for every window of the Manager when the first one opens: wry's defaults,
@@ -82,7 +139,7 @@ struct Job {
     tree: Mutex<Option<ProcessTree>>, requested: AtomicBool, cancelled: AtomicBool,
 }
 struct AppState {
-    data: PathBuf, runtime: PathBuf, runtime_error: Mutex<Option<String>>, runtime_ready: AtomicBool,
+    data: PathBuf, runtime: PathBuf, runtime_check: Arc<OnceLock<Result<(), String>>>,
     preferences: Mutex<Preferences>, jobs: Mutex<BTreeMap<String, Arc<Job>>>, exiting: AtomicBool,
     /// The setting read at start: the web engine keeps it until the Manager restarts.
     app_without_gpu: bool,
@@ -103,11 +160,11 @@ fn manager_origin(label: &str, url: &tauri::Url) -> bool {
 fn verify_runtime(root: &Path) -> Result<(), String> {
     let manifest: Value = serde_json::from_str(include_str!("../runtime-manifest.json")).map_err(|e| e.to_string())?;
     let files = manifest["files"].as_object().ok_or("Invalid bundled runtime inventory")?;
+    let mut buffer = [0u8; 65536];
     for (relative, expected) in files {
         if Path::new(relative).components().any(|part| !matches!(part, std::path::Component::Normal(_))) { return Err("Invalid bundled runtime path".into()); }
         let mut file = fs::File::open(root.join(relative)).map_err(|_| format!("A bundled runtime file is missing: {relative}. Restore the complete portable app folder."))?;
         let mut hasher = Sha256::new();
-        let mut buffer = [0u8; 65536];
         loop {
             let count = file.read(&mut buffer).map_err(|e| e.to_string())?;
             if count == 0 { break; }
@@ -116,6 +173,9 @@ fn verify_runtime(root: &Path) -> Result<(), String> {
         if format!("{:x}", hasher.finalize()) != expected.as_str().unwrap_or("") { return Err(format!("Bundled runtime verification failed: {relative}. Restore the portable app before running operations.")); }
     }
     Ok(())
+}
+fn require_verified(check: &OnceLock<Result<(), String>>) -> Result<(), String> {
+    check.get().cloned().unwrap_or_else(|| Err("Manager is still checking its runtime".into()))
 }
 fn save_preferences(state: &AppState, preferences: &Preferences) -> Result<(), String> {
     let path = state.data.join("preferences.json");
@@ -338,26 +398,27 @@ fn run_worker(app: tauri::AppHandle, job: Arc<Job>, action: Action, args: Value)
 }
 
 #[tauri::command]
+async fn wait_for_runtime(window: WebviewWindow, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    authorize(&window)?;
+    let check = state.runtime_check.clone();
+    let root = state.runtime.clone();
+    tauri::async_runtime::spawn_blocking(move || check.get_or_init(|| verify_runtime(&root)).clone()).await.map_err(|e| e.to_string())?
+}
+#[tauri::command]
 async fn get_state(window: WebviewWindow, state: tauri::State<'_, AppState>) -> Result<Value, String> {
     authorize(&window)?;
-    if !state.runtime_ready.load(Ordering::SeqCst) && state.runtime_error.lock().unwrap().is_none() {
-        let root = state.runtime.clone();
-        let error = tauri::async_runtime::spawn_blocking(move || verify_runtime(&root)).await.map_err(|e| e.to_string())?.err();
-        state.runtime_ready.store(error.is_none(), Ordering::SeqCst);
-        *state.runtime_error.lock().unwrap() = error;
-    }
+    let check = state.runtime_check.get();
     let jobs: Vec<JobSnapshot> = state.jobs.lock().unwrap().values().map(|job| job.snapshot.lock().unwrap().clone()).collect();
     let home = window.app_handle().path().home_dir().map_err(|e| e.to_string())?;
     let mut destination = home.join("WanGP");
     let mut suffix = 2;
     while destination.exists() { destination = home.join(format!("WanGP-{suffix}")); suffix += 1; }
-    Ok(json!({"version":env!("CARGO_PKG_VERSION"), "platform":std::env::consts::OS, "preferences":preferences_view(&state.preferences.lock().unwrap()), "runtime_error":state.runtime_error.lock().unwrap().clone(), "app_without_gpu_active":state.app_without_gpu, "data_directory":state.data, "default_installation":destination, "jobs":jobs}))
+    Ok(json!({"version":env!("CARGO_PKG_VERSION"), "platform":std::env::consts::OS, "preferences":preferences_view(&state.preferences.lock().unwrap()), "runtime_pending":check.is_none(), "runtime_error":check.and_then(|result| result.as_ref().err()), "app_without_gpu_active":state.app_without_gpu, "data_directory":state.data, "default_installation":destination, "jobs":jobs}))
 }
 #[tauri::command]
 fn start_job(window: WebviewWindow, app: tauri::AppHandle, state: tauri::State<AppState>, action: Action, mut args: Value) -> Result<String, String> {
     authorize(&window)?;
-    if let Some(error) = &*state.runtime_error.lock().unwrap() { return Err(error.clone()); }
-    if !state.runtime_ready.load(Ordering::SeqCst) { return Err("Manager is still checking its runtime".into()); }
+    require_verified(&state.runtime_check)?;
     if state.exiting.load(Ordering::SeqCst) { return Err("Manager is shutting down".into()); }
     if matches!(action, Action::Launch) {
         let preferences = state.preferences.lock().unwrap();
@@ -373,13 +434,22 @@ fn start_job(window: WebviewWindow, app: tauri::AppHandle, state: tauri::State<A
     }
     let mut jobs = state.jobs.lock().unwrap();
     if jobs.values().filter(|job| !job.snapshot.lock().unwrap().done).count() >= 8 { return Err("Wait for another operation to finish".into()); }
+    if jobs.values().any(|job| {
+        let other = job.snapshot.lock().unwrap();
+        !other.done && ((matches!(action, Action::ManagerStorage) && uses_storage(&other.action))
+            || (matches!(other.action, Action::ManagerStorage) && uses_storage(&action))
+            || (matches!(action, Action::Preview | Action::Apply) && matches!(other.action, Action::Preview | Action::Apply)))
+    }) {
+        return Err("Wait for the current storage or installation operation to finish.".into());
+    }
     // Worker cleanup reads the registered roots from preferences. An in-flight
     // registration or activation publishes its new environment in finish().
     let changes_registry = |action: &Action| matches!(action, Action::Register | Action::Apply | Action::Recover);
     if jobs.values().any(|job| {
         let other = job.snapshot.lock().unwrap();
-        !other.done && ((matches!(action, Action::RemoveVersion) && changes_registry(&other.action))
-            || (changes_registry(&action) && matches!(other.action, Action::RemoveVersion)))
+        // Apply can also prune old checkpoints after a successful update.
+        !other.done && ((matches!(action, Action::RemoveVersion | Action::Apply) && changes_registry(&other.action))
+            || (changes_registry(&action) && matches!(other.action, Action::RemoveVersion | Action::Apply)))
     }) {
         return Err("Wait for installation changes and saved version removal to finish before starting another change.".into());
     }
@@ -426,6 +496,36 @@ fn select_installation(window: WebviewWindow, state: tauri::State<AppState>, roo
     let mut next = preferences.clone(); next.selected = Some(root);
     save_preferences(&state, &next)?; *preferences = next; Ok(())
 }
+fn without_installation(current: &Preferences, root: &str) -> Result<Preferences, String> {
+    // A disconnected drive cannot be canonicalized. Match the exact registered name without probing the disk.
+    let mut next = current.clone();
+    next.installations.retain(|entry| entry["root"] != root);
+    if next.installations.len() == current.installations.len() { return Err("Unknown installation".into()); }
+    if next.selected.as_deref() == Some(root) || next.selected.is_none() {
+        next.selected = next.installations.first().and_then(|item| item["root"].as_str()).map(str::to_owned);
+    }
+    Ok(next)
+}
+
+#[tauri::command]
+fn forget_installation(window: WebviewWindow, state: tauri::State<AppState>, root: String) -> Result<Value, String> {
+    authorize(&window)?;
+    require_verified(&state.runtime_check)?;
+    // Hold the same guard as start_job through the atomic preferences write.
+    let jobs = state.jobs.lock().unwrap();
+    if jobs.values().any(|job| {
+        let s = job.snapshot.lock().unwrap();
+        !s.done && (uses_storage(&s.action) || (matches!(s.action, Action::Launch) && s.args["root"] == root))
+    }) {
+        return Err("Stop this installation and wait for maintenance to finish before forgetting it.".into());
+    }
+    let mut preferences = state.preferences.lock().unwrap();
+    let next = without_installation(&preferences, &root)?;
+    save_preferences(&state, &next)?;
+    *preferences = next;
+    Ok(preferences_view(&preferences))
+}
+
 #[tauri::command]
 fn set_port(window: WebviewWindow, state: tauri::State<AppState>, port: u16) -> Result<(), String> {
     authorize(&window)?;
@@ -451,15 +551,48 @@ fn updated_launch_preferences(preferences: &Preferences, data: &Path, mut option
     Ok(next)
 }
 
+fn apply_manager_theme(window: &WebviewWindow, theme: Appearance) {
+    let _ = window.set_theme(theme.native());
+    let _ = window.set_background_color(Some(theme.background()));
+}
+
+// The header shortcut must never commit a partially edited preferences form.
 #[tauri::command]
-fn set_launch_options(window: WebviewWindow, state: tauri::State<AppState>, options: LaunchOptions, password: Option<String>, port: Option<u16>, app_without_gpu: Option<bool>, app_window_mode: Option<AppWindowMode>) -> Result<Value, String> {
+fn set_manager_theme(window: WebviewWindow, state: tauri::State<AppState>, theme: Appearance) -> Result<(), String> {
+    authorize(&window)?;
+    let mut preferences = state.preferences.lock().unwrap();
+    let mut next = preferences.clone();
+    next.theme = theme;
+    save_preferences(&state, &next)?;
+    *preferences = next;
+    drop(preferences);
+    apply_manager_theme(&window, theme);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_launch_options(
+    window: WebviewWindow, state: tauri::State<AppState>, options: LaunchOptions,
+    password: Option<String>, port: Option<u16>, app_without_gpu: Option<bool>,
+    app_window_mode: Option<AppWindowMode>, update_kernel_wheels: Option<bool>, restore_modified_on_repair: Option<bool>,
+    theme: Option<Appearance>, theme_in_browser: Option<bool>, check_updates_on_startup: Option<bool>,
+) -> Result<Value, String> {
     authorize(&window)?;
     let mut preferences = state.preferences.lock().unwrap();
     let mut next = updated_launch_preferences(&preferences, &state.data, options, password, port)?;
     if let Some(value) = app_without_gpu { next.app_without_gpu = value; }
     if let Some(mode) = app_window_mode { next.app_window_mode = mode; }
+    if let Some(value) = restore_modified_on_repair { next.restore_modified_on_repair = value; }
+    if let Some(value) = update_kernel_wheels { next.update_kernel_wheels = value; }
+    if let Some(value) = theme { next.theme = value; }
+    if let Some(value) = theme_in_browser { next.theme_in_browser = value; }
+    if let Some(value) = check_updates_on_startup { next.check_updates_on_startup = value; }
+    let changed_theme = (next.theme != preferences.theme).then_some(next.theme);
     save_preferences(&state, &next)?; *preferences = next;
-    Ok(preferences_view(&preferences))
+    let view = preferences_view(&preferences);
+    drop(preferences);
+    if let Some(theme) = changed_theme { apply_manager_theme(&window, theme); }
+    Ok(view)
 }
 
 /// COM or GObject objects of the main thread, carried through the dialog's thread and used again only on the main thread.
@@ -544,6 +677,15 @@ fn ask_where_to_save(webview: tauri::webview::PlatformWebview, window: WebviewWi
     view.add_weak_ref_notify_local(move || context.disconnect(handler));
 }
 
+fn server_page(url: &str, presentation: &str, preferences: &Preferences) -> Result<tauri::Url, String> {
+    let mut parsed: tauri::Url = url.parse().map_err(|_| "Invalid server URL")?;
+    if parsed.scheme() != "http" || parsed.host_str() != Some("127.0.0.1") || parsed.port().is_none() { return Err("Only the verified loopback server can be opened".into()); }
+    if presentation == "app" || preferences.theme_in_browser {
+        preferences.theme.apply_to_page(&mut parsed);
+    }
+    Ok(parsed)
+}
+
 #[tauri::command]
 async fn open_server(window: WebviewWindow, app: tauri::AppHandle, state: tauri::State<'_, AppState>, id: String, presentation: String) -> Result<(), String> {
     authorize(&window)?;
@@ -553,8 +695,10 @@ async fn open_server(window: WebviewWindow, app: tauri::AppHandle, state: tauri:
     let url = snapshot.server_url.clone().ok_or("Wait for this installation's server to be ready")?;
     let installation_name = snapshot.args["root"].as_str().and_then(|root| Path::new(root).file_name()).and_then(|name| name.to_str()).unwrap_or("WanGP").to_owned();
     drop(snapshot);
-    let parsed: tauri::Url = url.parse().map_err(|_| "Invalid server URL")?;
-    if parsed.scheme() != "http" || parsed.host_str() != Some("127.0.0.1") || parsed.port().is_none() { return Err("Only the verified loopback server can be opened".into()); }
+    let (parsed, theme, mode) = {
+        let preferences = state.preferences.lock().unwrap();
+        (server_page(&url, &presentation, &preferences)?, preferences.theme, preferences.app_window_mode)
+    };
     match presentation.as_str() {
         "app" => {
             let label = format!("wangp-{id}");
@@ -564,8 +708,10 @@ async fn open_server(window: WebviewWindow, app: tauri::AppHandle, state: tauri:
             }
             let origin = parsed.origin().ascii_serialization();
             let title = format!("WanGP App - {installation_name}");
-            let mode = state.preferences.lock().unwrap().app_window_mode;
+            let background = if theme == Appearance::System && window.theme().ok() == Some(tauri::Theme::Dark) { Appearance::Dark } else { theme };
             let builder = tauri::WebviewWindowBuilder::new(&app, label, WebviewUrl::External(parsed)).title(&title).inner_size(1280.0, 850.0)
+                .theme(theme.native()).background_color(background.background())
+                .initialization_script(include_str!("app_theme.js"))
                 .maximized(mode == AppWindowMode::Maximized).fullscreen(mode == AppWindowMode::Fullscreen)
                 .disable_drag_drop_handler();  // the web view keeps its own drag and drop: pages drag their items and take dropped files, as in a browser
             #[cfg(windows)]
@@ -595,9 +741,15 @@ async fn open_server(window: WebviewWindow, app: tauri::AppHandle, state: tauri:
             }
             Ok(())
         }
-        "browser" => open_url(&url),
+        "browser" => open_url(parsed.as_str()),
         _ => Err("Unknown presentation".into()),
     }
+}
+
+#[tauri::command]
+fn open_wangp_notes(window: WebviewWindow) -> Result<(), String> {
+    authorize(&window)?;
+    open_url(&format!("{PROJECT_PAGE}/blob/main/README.md#-latest-updates"))
 }
 
 #[tauri::command]
@@ -628,12 +780,74 @@ mod tests {
     fn existing_preferences_default_to_no_extra_launch_options() {
         let mut preferences: Preferences = serde_json::from_value(json!({"schema_version":1,"installations":[],"selected":null,"port":7866})).unwrap();
         assert!(preferences.app_window_mode == AppWindowMode::Windowed);
+        assert!(preferences.update_kernel_wheels && Preferences::default().update_kernel_wheels);
+        assert!(!preferences.restore_modified_on_repair && !Preferences::default().restore_modified_on_repair);
+        preferences.restore_modified_on_repair = true;
+        preferences.update_kernel_wheels = false;
         assert!(!preferences.launch_options.listen && !preferences.launch_options.verbose && !preferences.launch_options.authentication);
         preferences.launch_options = LaunchOptions { listen:true, verbose:true, authentication:true, ..LaunchOptions::default() };
         let restored: Preferences = serde_json::from_slice(&serde_json::to_vec(&preferences).unwrap()).unwrap();
         assert!(restored.launch_options.listen && restored.launch_options.verbose && restored.launch_options.authentication);
+        assert!(!restored.update_kernel_wheels && restored.restore_modified_on_repair);
         assert!(serde_json::from_value::<LaunchOptions>(json!({"listen":"true"})).is_err());
         assert!(serde_json::from_value::<LaunchOptions>(json!({"extra":"--server-port 1"})).is_err());
+    }
+
+    #[test]
+    fn forgetting_unreachable_installations_preserves_other_settings() {
+        let mut prefs = Preferences::default();
+        prefs.installations = vec![json!({"root":"missing"}), json!({"root":"other","name":"Dev"})];
+        prefs.selected = Some("missing".into());
+        prefs.authentication_secret = Some(vec![1, 2]);
+        assert!(without_installation(&prefs, "miss").is_err());
+        let other = without_installation(&prefs, "other").unwrap();
+        assert_eq!(other.selected.as_deref(), Some("missing"));
+        let kept = without_installation(&prefs, "missing").unwrap();
+        assert_eq!(kept.selected.as_deref(), Some("other"));
+        assert_eq!(kept.installations, vec![prefs.installations[1].clone()]);
+        assert_eq!(kept.authentication_secret, prefs.authentication_secret);
+        assert!(preferences_view(&kept).get("authentication_secret").is_none());
+        let empty = without_installation(&kept, "other").unwrap();
+        assert!(empty.selected.is_none() && empty.installations.is_empty());
+    }
+
+    #[test]
+    fn appearance_and_update_defaults_survive_upgrades() {
+        let legacy = json!({"schema_version":1,"installations":[],"selected":null,"port":7865});
+        for mut prefs in [Preferences::default(), serde_json::from_value(legacy).unwrap()] {
+            assert!(prefs.theme == Appearance::System && prefs.theme_in_browser && prefs.check_updates_on_startup);
+            prefs.theme = Appearance::Dark;
+            prefs.theme_in_browser = false;
+            prefs.check_updates_on_startup = false;
+            let restored: Preferences = serde_json::from_value(serde_json::to_value(&prefs).unwrap()).unwrap();
+            let view = preferences_view(&restored);
+            assert_eq!(view["theme"], "dark");
+            assert_eq!(view["theme_in_browser"], false);
+            assert_eq!(view["check_updates_on_startup"], false);
+        }
+        assert!(serde_json::from_value::<Appearance>(json!("unknown")).is_err());
+    }
+
+    #[test]
+    fn gradio_theme_respects_browser_opt_out_and_preserves_server_url() {
+        let url = "http://127.0.0.1:7865/path?foo=1&foo=2#tab";
+        let mut prefs = Preferences::default();
+        for presentation in ["app", "browser"] {
+            assert_eq!(server_page(url, presentation, &prefs).unwrap().as_str(), url);
+            assert!(server_page("https://example.com:7865/", presentation, &prefs).is_err());
+        }
+        for (theme, name) in [(Appearance::Dark, "dark"), (Appearance::Light, "light")] {
+            prefs.theme = theme;
+            prefs.theme_in_browser = true;
+            let expected = format!("http://127.0.0.1:7865/path?foo=1&foo=2&__theme={name}#tab");
+            assert_eq!(server_page(url, "browser", &prefs).unwrap().as_str(), expected);
+            prefs.theme_in_browser = false;
+            assert_eq!(server_page(url, "browser", &prefs).unwrap().as_str(), url);
+            assert_eq!(server_page(url, "app", &prefs).unwrap().as_str(), expected);
+            assert_eq!(server_page(&expected, "app", &prefs).unwrap().as_str(), expected);
+        }
+        prefs.theme = Appearance::System;
+        assert_eq!(server_page("http://127.0.0.1:7865/?__theme=dark", "app", &prefs).unwrap().as_str(), "http://127.0.0.1:7865/");
     }
 
     #[test]
@@ -694,6 +908,15 @@ mod tests {
     }
 
     #[test]
+    fn workers_need_a_completed_successful_runtime_check() {
+        let check = OnceLock::new();
+        assert!(require_verified(&check).unwrap_err().contains("still checking"));
+        check.set(Err("invalid bundle".into())).unwrap();
+        assert_eq!(require_verified(&check).unwrap_err(), "invalid bundle");
+        assert!(require_verified(&OnceLock::from(Ok(()))).is_ok());
+    }
+
+    #[test]
     fn runtime_inventory_rejects_missing_and_modified_workers() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.bundle");
         assert!(verify_runtime(&root).is_ok());
@@ -709,7 +932,7 @@ mod tests {
 #[tauri::command]
 async fn export_diagnostics(window: WebviewWindow, app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
     authorize(&window)?;
-    let report = json!({"manager_version":env!("CARGO_PKG_VERSION"), "runtime_error":state.runtime_error.lock().unwrap().clone(), "installations":state.preferences.lock().unwrap().installations, "jobs":state.jobs.lock().unwrap().values().map(|job| job.snapshot.lock().unwrap().clone()).collect::<Vec<_>>()});
+    let report = json!({"manager_version":env!("CARGO_PKG_VERSION"), "runtime_error":require_verified(&state.runtime_check).err(), "installations":state.preferences.lock().unwrap().installations, "jobs":state.jobs.lock().unwrap().values().map(|job| job.snapshot.lock().unwrap().clone()).collect::<Vec<_>>()});
     tauri::async_runtime::spawn_blocking(move || {
         let Some(file) = app.dialog().file().set_file_name("wangp-manager-diagnostics.json").blocking_save_file() else { return Ok(None); };
         let path = file.into_path().map_err(|e| e.to_string())?;
@@ -779,10 +1002,27 @@ pub fn run() {
                 Err(error) => { runtime_error = Some(format!("Cannot read Manager preferences: {error}")); Preferences::default() },
             };
             let app_without_gpu = preferences.app_without_gpu;
-            app.manage(AppState { data, runtime, runtime_error:Mutex::new(runtime_error), runtime_ready:AtomicBool::new(false), preferences:Mutex::new(preferences), jobs:Mutex::new(BTreeMap::new()), exiting:AtomicBool::new(false), app_without_gpu });
+            let theme = preferences.theme;
+            // Overlap the full integrity check with WebView creation. Only the
+            // local shell can render early. All workers share the same gate.
+            let runtime_check = Arc::new(OnceLock::new());
+            if let Some(error) = runtime_error {
+                let _ = runtime_check.set(Err(error));
+            } else {
+                let check = runtime_check.clone();
+                let root = runtime.clone();
+                tauri::async_runtime::spawn_blocking(move || { check.get_or_init(|| verify_runtime(&root)); });
+            }
+            app.manage(AppState { data, runtime, runtime_check, preferences:Mutex::new(preferences), jobs:Mutex::new(BTreeMap::new()), exiting:AtomicBool::new(false), app_without_gpu });
             // Built here rather than from the configuration: its browser arguments depend on the preferences.
             let config = app.config().app.windows.iter().find(|window| window.label == "main").ok_or("The main window is not configured")?.clone();
-            let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?;
+            // Paint the loading screen in the saved theme, even before get_state returns.
+            let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?
+                .theme(theme.native()).background_color(theme.background())
+                .initialization_script(format!("window.__WANGP_THEME__ = {};", serde_json::to_string(&theme)?))
+                .visible(false).on_page_load(|window, page| {
+                    if matches!(page.event(), tauri::webview::PageLoadEvent::Finished) { let _ = window.show(); }
+                });
             #[cfg(windows)]
             let builder = if app_without_gpu { builder.additional_browser_args(WITHOUT_GPU_ARGUMENTS) } else { builder };
             builder.build()?;
@@ -798,6 +1038,6 @@ pub fn run() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_state, start_job, cancel_job, pick_path, select_installation, set_port, set_launch_options, open_server, open_manager_download, github_star, set_console_fullscreen, console_text, export_diagnostics, stop_and_exit])
+        .invoke_handler(tauri::generate_handler![get_state, wait_for_runtime, start_job, cancel_job, pick_path, select_installation, forget_installation, set_port, set_launch_options, set_manager_theme, open_server, open_manager_download, open_wangp_notes, github_star, set_console_fullscreen, console_text, export_diagnostics, stop_and_exit])
         .run(context).expect("Unable to start WanGP Manager");
 }

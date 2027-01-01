@@ -3,13 +3,14 @@
 from html import escape
 import json
 import re
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlencode
 
 from tqdm import tqdm
 
 from shared.gradio.app_icons import icon
 from shared.utils.plugins import get_plugin_navigation, get_plugin_web_apps
 from shared.utils.bundled_apps import FEATURED_APPS, VISITED_KEY
+from shared.utils.wgp_config_migration import PLUGIN_ID_MIGRATIONS
 
 _CONFIG_SCRIPT = re.compile(r'(window\.gradio_config\s*=\s*)(.*?)(;</script>)', re.DOTALL)
 
@@ -57,7 +58,12 @@ class AddonNavigationMiddleware:
             path = scope["path"].removeprefix(root).rstrip("/")
             query = dict(parse_qsl(scope.get("query_string", b"").decode("utf-8"), keep_blank_values=True))
             folder = next((entry for entry in get_plugin_navigation() if entry.path == path), None)
-            navigation = folder or next((entry for entry in get_plugin_navigation() if not path and entry.plugin_id == query.get("app")), None)
+            if not folder and path == "/avatar" and any(entry.path == "/soulmancer" for entry in get_plugin_navigation()):
+                from starlette.responses import RedirectResponse
+                url = root + "/soulmancer/" + (("?" + urlencode(query)) if query else "")
+                return await RedirectResponse(url)(scope, receive, send)
+            app_id = PLUGIN_ID_MIGRATIONS.get(query.get("app"), query.get("app"))
+            navigation = folder or next((entry for entry in get_plugin_navigation() if not path and entry.plugin_id == app_id), None)
             if navigation:
                 embedded = query.get("embedded") == "1"
                 web_page = any(entry.path == path and entry.plugin_id == navigation.plugin_id for entry in get_plugin_web_apps())
@@ -92,13 +98,15 @@ def mount_web_apps(app, base_url):
     """Called once by the shared server after the Plugin manager has loaded apps."""
     import traceback
     public_apps = {}
+    failed_paths = set()
     for web_app in get_plugin_web_apps():
         try:
             app.mount(web_app.path, web_app.factory())
             public_apps[web_app.plugin_id] = web_app
         except Exception:
+            failed_paths.add(web_app.path)
             print(f"[Plugins] Could not start the web app of Plugin '{web_app.plugin_id}':")
             traceback.print_exc()
-    public_apps.update({entry.plugin_id: entry for entry in get_plugin_navigation() if entry.enabled})
+    public_apps.update({entry.plugin_id: entry for entry in get_plugin_navigation() if entry.enabled and entry.path not in failed_paths})
     for entry in public_apps.values():
         tqdm.write(f"{entry.name} App: {base_url.rstrip('/')}{entry.path}/")

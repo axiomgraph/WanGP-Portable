@@ -72,13 +72,19 @@ The production opens on its **Brief**, which saves itself as you type:
   chooses, with most shots lasting about 4 to 7 seconds. Give a range to set it yourself, such as 8 to 15 seconds for long takes (or only one end of it): long shots take longer to render, and a shot lasts at most what its model makes in one go (about 15 seconds with MiniMax H3).
 - **Voices** (not for music videos and illustrated stories): how the lines get their sound.
   - **Recorded first** (the default) records each line in its speaker's voice, and the video follows the recording. A speaker keeps one voice for the whole production, which is what long dialogue needs.
-  - **From the video model** lets the model say the lines itself, with its own sound: nothing is recorded, and no speech model is needed. Choose the language of the lines beside it, or simply ask the showrunner in the chat ("use the video model's own voices"): it switches this choice and tells you. It suits short pieces and single speakers: a speaker's voice and level can change from shot to shot (**Even voices** on the Timeline evens out the level in the export), and a line's subtitle stays up for its whole shot. Give a shot about 0.4 seconds a word plus a second, no more: with time left, the model tends to add words of its own. Each take is then listened to. Words before the first line and after the last one are cut, with the sound fading out, while a shot that adds nothing plays to its end; turn off **Cut words that are not in these lines**, under the shot's dialogue, for a shot that should run on, and a trim you set yourself always stays. A line the take got wrong, or words added between two lines, are shown on the shot: **Render again** tries another take. This only reads words, so a mumble or a laugh stays, and a cut can leave a sliver of a word. The MiniMax H3 video models can do this. When none of your templates can, lines are recorded first, and the Brief says so. For a language the model does not speak, give the shots in that language your own recordings (**Use my recording…** on a line, or **Use my audio…** for the whole shot): those shots follow them.
+  - **From the video model** generates dialogue and scene sounds together. Choose the language beside it. You can also ask the showrunner in chat to use the video model's own voices.
+
+    With **H3 Ref2VA**, add a voice sample of at least two seconds to each speaker's Cast card and assign each line to its speaker. Showrunner uses up to three samples per shot, in order of first speech. If your prompt already assigns each sample to a speaker, H3 keeps that order. Standard Ref2VA needs one reference picture or video per sample. Pika H3 Flex allows more voices than pictures. For other speakers, Showrunner includes their voice description when available. FL2VA uses descriptions only.
+
+    A speaker's voice and level can change from shot to shot (**Even voices** on the Timeline evens out the level in the export), and a line's subtitle stays up for its whole shot. Allow about 0.4 seconds per word plus one second per shot. With extra time, the model tends to add words of its own. Each take is then listened to. Words before the first line and after the last one are cut, with the sound fading out, while a shot that adds nothing plays to its end. Turn off **Cut words that are not in these lines**, under the shot's dialogue, for a shot that should run on, and a trim you set yourself always stays. A line the take got wrong, or words added between two lines, appear on the shot. Use **Render again** to try another take. This only reads words, so a mumble or a laugh stays, and a cut can leave a sliver of a word. When none of your templates can voice dialogue, lines are recorded first, and the Brief says so. For a language the model does not speak, give the shots in that language your own recordings with **Use my recording…** on a line or **Use my audio…** for the whole shot.
 - **Review the plan before shooting** (on by default): the showrunner stops after planning so that you can edit the storyboard before any
   video is generated. Turn it off to let it plan and shoot in one go.
 - **Review the takes before the edit** (off by default): the showrunner shoots and checks the shots, then waits for you instead of
   assembling a cut on its own. It assembles only once you have approved the take of every shot in the edit; the Board shows **Waiting
   for your review** with the number of shots left to approve. **Assemble** on the Board, the Timeline or the showrunner's panel still
   works at any time.
+  - **I check the takes myself** (shown with it, off by default): the showrunner shoots without watching each take, which is faster: you
+    approve the takes or mark them for a redo, and it redoes only the ones you marked.
 - **Let the showrunner look at my other productions** (on by default): each production has its own showrunner. When you ask for something
   like "make it like my other film" or "the same characters as in Lanterns", it can look at your other productions (their style,
   outline, shots and files) and copy the files it needs, such as a character's pictures or voice, into this production. It never
@@ -143,8 +149,31 @@ The **Cast** page holds the people, recurring things and places of the productio
   models this production uses and says how many of the member's shots can use it; the other shots are made without it. Shots already
   made do not change: **Render again** or **Fix…** uses it. Turned off in Settings, no shot uses a LoRA from its card.
 
+Plugins can add their own buttons to these cards, for example to open a place in a tool that builds sets and send views of it back. A
+plugin's button opens its page in a new browser tab.
+
 Every shot that shows a cast member is generated from that member's reference picture, so faces, hair and clothes stay the same over
 dozens of shots. Dropping a photo anywhere on the Cast page adds a new member.
+
+**Library**, at the top of the Cast page (and **From the library…** where you add a member), opens your **cast library**: the people,
+places and things you use in many productions, with their pictures, and below them the casts of your other productions. Tick the members
+you want and press **Add**: their pictures, looks, voice, description and LoRA are copied into this production, so a recurring character
+does not have to be cast again. A member with the same name here is updated rather than added twice. Their looks keep their pictures but
+not the sequences of the other production: choose where each look is worn here. The library and the other productions do not change.
+
+The book button on a cast card (**Save to library**) saves that member to the library (saving again updates it); it stays highlighted and
+reads **In library** while the library holds a member of that name. **×** on a member of the library removes them from it; the productions that copied them keep their copy. The **…**
+button beside **Library** saves the whole cast at once, and exports this production's cast, or the library, as a .zip, and imports one: to
+keep a cast as a template, share it, or move it to another PC (**Import production** on the home page opens such a .zip too).
+
+The slider at the top of the page sets the size of the cards. On small cards the buttons show only their icons; point at one to read what
+it does. Click a member's picture, or an idea's, to look at it closely: the wheel zooms.
+
+**Ideas for a member:** **Ideas** on a card asks the showrunner for three other looks of that member (or views of that place),
+each with a picture, and you can say what they should explore. The pictures keep the background of the member's
+current one unless you ask for another, such as "on a plain background"; a member without a picture gets a plain background. Nothing changes until you press **Use this** on one: its text becomes the
+member's description and its picture their reference picture. The picture it replaces stays among the member's pictures: click it to go back
+to it. **×** dismisses an idea.
 
 **Voices** are measured against their card. A voice that sounds like the other sex than the card says is made again, a spoken line that moves far from its speaker's voice is spoken again without its delivery note, and a song whose lead voice does not fit the singer on screen is reported before shooting. The showrunner tells you when it cannot fix one.
 
@@ -172,7 +201,13 @@ is shot (hover to play it), its status and the showrunner's opinion of the take.
 
 - **Select** a shot to open it on the right: watch its takes, read the showrunner's note, and edit what happens, its dialogue, the prompt,
   the duration, the camera, its model, who is in it, the transition into it, its trim and your notes for the showrunner. Edits save
-  themselves as you type.
+  themselves as you type. The arrows beside the shot's number step to the shot before or after it, to go over the film shot by shot.
+  A take's details say how long WanGP took to make it.
+- **Suggest ideas…**, under what happens, asks the showrunner for three other ways to make the shot, each with a concept picture; say
+  what they should explore, or leave it empty. The shot does not change until you press **Use this** on an idea: what happens becomes the
+  idea, its picture the shot's start picture (or one more reference when the shot goes on from the one before it; a start picture it
+  replaces waits in the media bin), and the showrunner
+  writes the prompt again before the next render. **×** dismisses an idea.
 - **Dialogue**: the words spoken or sung in a shot, line by line, with who says them and an optional delivery note (whispered,
   angry…). The showrunner fills them from your script and speaks each line in its speaker's voice. A line keeps its recording until
   you change its words, its note or its speaker's voice; the showrunner then speaks it again before re-shooting. The card shows the
@@ -228,10 +263,10 @@ that shot alone and stops there, to see it before the rest. **Render now**, besi
 The line under **Storyboard** gives the picture size of the shots: the real size of their takes, and for a shot not shot yet what its model makes of the
 brief's resolution (a model works on a grid of pixels, so 1280×720 can come out at 1280×704). Change it in the brief. Point at it for the details.
 
-Next to the button, the Board says roughly how long generating those shots takes ("about 12 min"). The estimate comes from the time the
+Next to the button, the Board says roughly how long rendering those shots takes ("renders about 12 min"). The estimate comes from the time the
 same models really took for earlier takes at the production's picture size: this production's takes first, then your other
-productions'. Before any take of a model was timed, it says that the estimate comes after the first take. The showrunner's checks, voices
-and retakes add to it. **Shoot** in the showrunner's panel shows the same estimate when you point at it.
+productions'. Before any take of a model was timed, it says that the estimate comes after the first take. The showrunner's own work comes on top (writing, voices and
+music, checking each take, retakes), so a whole shoot takes longer than its renders. **Shoot** in the showrunner's panel shows the same estimate when you point at it.
 
 ## Takes and Verdicts
 
@@ -250,7 +285,9 @@ Only you approve a shot, and you need to only when takes wait for your review be
 - Click another take to use it in the edit. Right-click a take to **compare** it with the one in use: a split view with a handle to slide,
   played in sync; **Use B** keeps the other take, **Done** closes the comparison.
 - **Render again** renders another take at once from the shot's settings and prompt, without the showrunner and without any note: for a take that only needs another try, or after you edited the prompt yourself. When you change what happens, the camera or the cast of a shot that already has a prompt, the panel says the prompt was written before your change: **Fix…** has the showrunner write it again (it always does before rendering that shot), and **Render again** still uses the prompt as it is.
-- **+ Shot** adds a shot after the selected one, in its part (at the end when none is selected); drag its card to move it.
+- **+ Shot** adds a shot after the selected one, in its part (at the end when none is selected); drag its card to move it. To start a
+  new shot set up like an existing one, right-click that shot and choose **Duplicate without its prompt**: the copy keeps its model, cast,
+  camera, pictures and length, with nothing written in its prompt or **What happens**.
 - After changing someone on the **Cast** page, **Re-shoot N** on their card shoots again the shots showing them, with their new look and voice.
 
 ## Working Without the Showrunner
@@ -261,6 +298,12 @@ You can make a production by hand, with no language model at all: to keep every 
 2. On the **Board**, press **+ Shot** for each shot, then write **What happens**, its camera and duration, who is in it and its dialogue.
 3. Press **Render now** in the shot's panel, or right-click it, or select several shots and press it in the panel. Without Deepy Prime, the Board's main button renders every shot still to shoot.
 4. Check each take yourself, use **Render again** for another try, then press **Assemble**.
+
+To work on a shot in WanGP's video generator instead, with every setting at hand, press **Video Generator** in the shot's panel: the
+generator opens with the model, prompt, pictures, song or recorded lines and length Render now would use, ready to change and generate.
+A line not recorded yet is left out (Render now records it first). To bring the video you keep back, press **From WanGP…** in the shot's
+panel and pick it among WanGP's latest videos and pictures: it is copied into the production as the shot's take (dropping the file on the
+shot works too). The Video Generator button works in Showrunner's tab of WanGP, where the generator is beside it.
 
 A shot without a prompt gets one made from what you wrote (what happens, the camera, who is in it, the brief's look), word for word: open **Prompt** in the shot's panel to change it. A shot without a chosen model takes the brief's for what it shows. Lines of dialogue are recorded first in their speakers' voices, as when the showrunner shoots, unless **Voices** in the Brief is on **From the video model**: then they join the prompt when the shot renders, and a shot without a chosen model takes one that can say them. Nobody checks these takes, and nothing is retried or assembled by itself.
 
@@ -302,6 +345,11 @@ over the song. Shots that are not shot yet appear as cards in their place, so th
   exactly as it was typed (read what the showrunner typed: double-click a text to correct it). A full-frame card hides the picture under it: after moving shots, check that a card does not cover a moment you want
   to see.
 - Choose the soundtrack: the **Song**, the **Shot sound** of each take, or a **Mix** of both.
+- The picture button beside **In** takes a **snapshot**: the frame under the playhead goes to the media bin as a picture, to drag onto a
+  shot (a start or end image, a reference) or a cast member.
+- **In** and **Out** (or the I and O keys) mark a part of the edit at the playhead, drawn in blue over the lanes; double-click a button to
+  clear its mark. **Part** exports that part alone, made as the whole edit is (transitions, sound at the level of the whole mix, text and
+  subtitles), and downloads it: to watch a scene at full quality or share it without exporting everything. It is no new version.
 
 ## Models
 
@@ -337,6 +385,10 @@ spoken line.
   as Default models does, under their categories, and marks the brief's choice.
 - **Default models**, at the top of every page, sets what new productions start with. A production keeps its own choices once created;
   change them in its brief.
+
+While online, Showrunner can download the models for a production's templates and individual shot choices when needed, even if
+[Allow Model Downloads](DEEPY.md#allow-model-downloads) is set to **No Downloads**. This includes **Render now**.
+Offline, every required file must already be installed.
 
 ### Your prompt rules for a model
 
@@ -374,6 +426,8 @@ To follow its work more closely, turn on **Show the Deepy tab** in **Settings**:
 The panel starts open on a large screen and folded on a small one, and then stays as you left it: its arrow or the D key fold it to a strip of
 icons, which also shows when the showrunner is working or waiting for you. While it is folded, double-click a shot to open it, or click an icon.
 
+Use **+** beside the Showrunner message box to attach a script, shot list or other document. You can also drop documents onto the production. The files appear above the message box for your next note. Select a filename to download it or **×** to detach it. The production keeps the originals, including when you duplicate or export it. See [supported documents](DEEPY.md#attach-documents-in-deepy-prime).
+
 In the Showrunner tab, write in plain language ("faster cuts in the chorus", "make shot 3 at night"): while it works, your message reaches it at
 its next step; otherwise it starts working on it. To ask for something once it has finished, without changing what it is doing, use the clock
 button beside **Send** (or Ctrl+Enter): the message waits above the input and starts as a task of its own when the current one ends well. Several
@@ -381,11 +435,13 @@ wait in order, and the cross takes one back. After a stop, a pause or an error, 
 do at that moment: **Shoot**, **Assemble** and **Re-plan**, or **Pause** and **Stop** while it works. **Stop** interrupts it; it continues where
 it stopped when you ask again.
 When a task ends, the panel says what the showrunner changed (shots added, rewritten or removed, takes shot and judged, text, sound,
-new versions) and the shots it touched glow for a moment on the board. Shots appear as "shot 4" in its messages, in the order of the cut.
+new versions) and how long the whole task took, and the shots it touched glow for a moment on the board. Shots appear as "shot 4" in its messages, in the order of the cut.
 During a long wait, the line above the input tells a slow step from a stuck one: what Deepy is doing now and how many tokens it is reading before it
 can answer. Rest the pointer on it for Deepy's speed in tokens per second and how full its context is; the Deepy tab shows them under its window.
 
-Deepy keeps your latest conversations ready in RAM, so that it answers quickly when you come back to a production (**KV Caches Kept in RAM** in Configuration > Deepy / Prompt Enhancer, 2 by default). When this production's is no longer there, Deepy reads the conversation again, which can take up to a minute, and a bar in the Showrunner tab shows how far it has got.
+Deepy keeps your latest conversations ready in RAM, so that it answers quickly when you come back to a production (**KV Caches Kept in RAM** in Configuration > Deepy / Prompt Enhancer > KV Cache, 2 by default). When this production's is no longer there, Deepy reads the conversation again, which can take up to a minute, and a bar in the Showrunner tab shows how far it has got.
+
+To review a saved production chat during another render, choose **Showrunner** in Deepy Prime's **History**. You can browse the conversation, media and files without changing your active chat. **Open in Showrunner** takes you to the production in a new tab.
 
 **Pause** stops the showrunner after its current step (the shot or voice it is generating is finished and kept) and frees the GPU for
 other work: WanGP's models and Deepy's leave the video memory. **Pause now** also stops what it is generating; that shot is generated
@@ -393,6 +449,13 @@ again later. The production shows **Paused**, also after you close the page or r
 it stopped, in the same conversation with the showrunner, so it remembers what it was doing; a message you write while it is paused
 resumes it with your note. Meanwhile you can review, edit and assemble as usual: the showrunner reads your changes when it resumes.
 **Stop** gives up the paused task.
+
+**New conversation**, in the same row while the showrunner is not working, starts it again without what was said before: use it when an old
+request keeps coming back, when it repeats itself, or when the conversation has grown too long for Deepy's context. The production stays as it
+is (brief, cast, shots, takes, versions, a paused task, the messages waiting for after this task): the showrunner reads it again at its next task, and
+your earlier messages leave the panel. Subtitles, sounds or pictures the showrunner made during the conversation and that the production uses
+stay with it. The old conversation moves to the `.trash` folder of the productions root. Wishes you only said in the conversation are
+forgotten: write the lasting ones in the brief or the shots' notes first.
 
 The showrunner sometimes gets a call wrong and corrects it by itself; nothing is lost, and these calls stay out of the panel. What really failed is always shown. **Show every error** in **Settings** lists every one, for finding out what went wrong.
 
@@ -413,6 +476,10 @@ and a download button (the file keeps its name), and a checklist of what is left
 the same way. When the version you watch carries subtitles, **Subtitles** at the top of the player shows or hides them (the choice is
 remembered). When you change the edit after assembling, Deliver says that the last version is out of date, and the
 home page marks the production **Changed since delivery**. **Showrunner review**, beside **Assemble** on that page, has the showrunner assemble the edit, watch it and report what it finds; for a closer look, see Deep Review.
+
+**Frame**, above **Assemble**, crops the export to another shape without shooting anything again: 2.39:1 for a cinema look, 1.85:1,
+4:5, 9:16 and others. The picture is cropped from its middle, so keep what matters near the centre of the shots; text over the edit is laid
+out on the new shape. **As shot** keeps the shots' own shape. Changing it makes the last version out of date.
 
 **Sound and subtitles**, on the Deliver page, sums up what the export plays and shows besides the picture:
 
@@ -515,9 +582,15 @@ Each production is a folder holding its document, its media, its exports and the
 `settings/showrunner/productions` by default; `settings/showrunner/config.json` can point `productions_root` elsewhere (restart WanGP
 after changing it). A production's media also appear in WanGP's gallery under a workspace named after it.
 
+**Clean up…**, in a production's **…** menu on the home page (the button at the top right of its picture), frees the space of what it no longer uses: the takes its shots do not use
+(a take a version was cut with stays), test renders, replaced pictures and sounds, the takes of removed shots. It says how many files and
+how much space before it does anything. What the shots, the cast, the bin and each version use stays, and every version still plays and
+can be restored. The files move to the `.trash` folder of the productions root: empty it to free the space. Undo cannot go back before a
+clean-up.
+
 To tidy the home page, point at a production and click **Archive**: it leaves the grid for the folded **Archived** list at the bottom of the
-page, with everything kept, and its **Bring back** button returns it. **Delete** moves the production's folder to the `.trash` folder of
-the productions root, from where it can still be restored by hand.
+page, with everything kept, and its **Bring back** button returns it. **Delete** removes the gallery workspace entry and moves the
+production's folder to the `.trash` folder of the productions root, from where it can still be restored by hand.
 
 To keep a production or move it to another WanGP, open its **…** menu on the home page and choose **Export as .zip**: one file with its
 shots, takes, media, versions and exports. **Import a .zip…** above your productions opens such a file as a new production, here or in

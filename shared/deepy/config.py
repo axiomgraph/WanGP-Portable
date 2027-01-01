@@ -4,6 +4,9 @@ from __future__ import annotations
 import json
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -21,6 +24,7 @@ DEEPY_RESERVED_RAM_KEY = "deepy_reserved_ram"  # Deepy's language model kept in 
 DEEPY_VOICE_LANGUAGE_KEY = "deepy_voice_language"
 DEEPY_MODEL_SPEED_KEY = "deepy_model_speed"
 DEEPY_MODEL_SIZE_KEY = "deepy_model_size"
+DEEPY_MODEL_DOWNLOADS_KEY = "deepy_model_downloads"
 DEEPY_TOOL_GEN_IMAGE_KEY = "deepy_tool_gen_image"
 DEEPY_TOOL_EDIT_IMAGE_KEY = "deepy_tool_edit_image"
 DEEPY_TOOL_GEN_VIDEO_KEY = "deepy_tool_gen_video"
@@ -40,6 +44,7 @@ DEEPY_KV_CACHE_QUANTIZATION_KEY = "deepy_kv_cache_quantization"
 DEEPY_KEPT_KV_CACHES_KEY = "deepy_kept_kv_caches"
 DEEPY_FAST_CONTEXT_READING_KEY = "deepy_fast_context_reading"  # local Qwen with a quantized KV cache: contexts are read through dense FP16 keys and values (faster, more VRAM while reading)
 DEEPY_ROUTE_TAIL_SKIP_KEY = "deepy_route_tail_skip"  # Qwen3.8 Flash-Next: low-ranked experts missing from VRAM are left out of decoding (faster, slightly less precise)
+DEEPY_QWEN38_UNCENSORED_KEY = "deepy_qwen38_uncensored"  # Bonsai 2.5 and Loyal, independent of Qwen4
 DEEPY_QWEN4_UNCENSORED_KEY = "deepy_qwen4_uncensored"  # Qwen4-35B-A3B: the refusal edit applied at load (qwen4_exp.Qwen4RefusalEdit; about 3 % slower)
 DEEPY_FAST_CPU_EXPERTS_KEY = "deepy_fast_cpu_experts"  # Qwen3.8 Flash-Next and Qwen4: the experts out of VRAM computed by the CPU with 8-bit activations (faster; text depends on the placement)
 DEEPY_LOOP_CONTRAST_KEY = "deepy_loop_contrast"  # Inkling 2 Mini: loop contrastive decoding (the loop's last pass extrapolated away from its first; no extra work)
@@ -165,11 +170,11 @@ DEEPY_SESSION_GALLERY_MEDIA_MODE_DEFAULT = "link"
 DEEPY_MULTI_SESSION_DISABLED = "disabled"
 DEEPY_MULTI_SESSION_SELECTABLE = "selectable"
 DEEPY_MULTI_SESSION_DEDICATED = "dedicated"
-DEEPY_MULTI_SESSION_DEFAULT = DEEPY_MULTI_SESSION_DISABLED
+DEEPY_MULTI_SESSION_DEFAULT = DEEPY_MULTI_SESSION_SELECTABLE
 DEEPY_MULTI_SESSION_CHOICES = [
-    ("Disabled", DEEPY_MULTI_SESSION_DISABLED),
-    ("Multisessions with dedicated Workspace", DEEPY_MULTI_SESSION_DEDICATED),
     ("Multisessions with selectable Workspace", DEEPY_MULTI_SESSION_SELECTABLE),
+    ("Multisessions with dedicated Workspace", DEEPY_MULTI_SESSION_DEDICATED),
+    ("Disabled", DEEPY_MULTI_SESSION_DISABLED),
 ]
 DEEPY_CONFIG_FILENAME = "wgp_config.json"
 
@@ -807,12 +812,14 @@ def get_deepy_default_runtime_config() -> dict[str, Any]:
         DEEPY_ROUTE_TAIL_SKIP_KEY: False,
         DEEPY_FAST_CPU_EXPERTS_KEY: False,
         DEEPY_QWEN4_UNCENSORED_KEY: True,
+        DEEPY_QWEN38_UNCENSORED_KEY: True,
         DEEPY_LOOP_CONTRAST_KEY: False,
         DEEPY_FAST_CONTEXT_READING_KEY: False,
         DEEPY_ZERO_CUSTOM_SYSTEM_PROMPT_KEY: "",
         DEEPY_PRIME_CUSTOM_SYSTEM_PROMPT_KEY: DEEPY_PRIME_GUIDANCE_DEFAULT,
         DEEPY_MODEL_SPEED_KEY: "fast",
         DEEPY_MODEL_SIZE_KEY: "smaller",
+        DEEPY_MODEL_DOWNLOADS_KEY: "all",
         DEEPY_PRIME_MCP_SERVERS_KEY: {},
         DEEPY_MCP_AUTO_DISCOVER_PATHS_KEY: DEEPY_MCP_AUTO_DISCOVER_PATHS_DEFAULT,
         DEEPY_ALLOW_READ_FILE_SYSTEM_KEY: DEEPY_ALLOW_READ_FILE_SYSTEM_DEFAULT,
@@ -838,7 +845,69 @@ def set_deepy_runtime_config(server_config: dict[str, Any] | None, server_config
         return normalized
 
 
+@dataclass(frozen=True)
+class LocalEngine:
+    """Local Deepy Prime runtime requested by one plugin job. Never written to server settings."""
+    engine: str
+    quantization: str
+    context_tokens: int
+    speculative_method: str
+    reserved_ram: str | None = None  # None inherits Deepy's setting, including any expert policy.
+    q4_kv_cache: bool = False  # Require four-bit keys and values, preserving a selected Q4 variant and exact window.
+
+    def apply(self, config):
+        from shared.prompt_enhancer.config import PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, speculative_decoding_config
+        from shared.remote_llm.config import LLM_CONFIG_KEY, local_enhancer_id
+        model = local_enhancer_id(self.engine, fallback=0)
+        if model not in PRIME_ENHANCER_IDS:
+            raise ValueError(f"Unknown local Deepy Prime engine {self.engine}")
+        if self.reserved_ram is not None:
+            config = {**config, DEEPY_RESERVED_RAM_KEY: normalize_deepy_reserved_ram(self.reserved_ram)}
+        if self.q4_kv_cache:
+            body, exact = split_deepy_kv_cache_quantization(config.get(DEEPY_KV_CACHE_QUANTIZATION_KEY))
+            if body not in ("q4", "q4_1"):
+                config = {**config, DEEPY_KV_CACHE_QUANTIZATION_KEY: join_deepy_kv_cache_quantization("q4", exact)}
+        return {**config, LLM_CONFIG_KEY: {**(config.get(LLM_CONFIG_KEY) or {}), "deepy": self.engine},
+                "enhancer_enabled": model, "prompt_enhancer_quantization": self.quantization,
+                DEEPY_CONTEXT_TOKENS_KEY: self.context_tokens, DEEPY_COMPACTION_TYPE_KEY: DEEPY_COMPACTION_TYPE_SUMMARIZE,
+                DEEPY_COMPACTION_THINKING_KEY: False, PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY: speculative_decoding_config(self.speculative_method)}
+
+
+_local_engine = ContextVar("deepy_local_engine", default=None)
+
+
+@contextmanager
+def engine_scope(engine):
+    """Scoped independently on the service thread and on the assistant worker that runs the model."""
+    token = _local_engine.set(engine)
+    try:
+        yield
+    finally:
+        _local_engine.reset(token)
+
+
+def engine_config(config):
+    engine = _local_engine.get()
+    return config if engine is None else engine.apply(config)
+
+
+def engine_key(config):
+    """Settings that distinguish loaded models and their saved conversational K/V."""
+    from shared.prompt_enhancer.config import PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT, split_speculative_decoding
+    from shared.remote_llm.config import resolve_role_engine
+    quantization = config.get("prompt_enhancer_quantization", "quanto_int8")
+    edit = bool(config.get(DEEPY_QWEN38_UNCENSORED_KEY, True)) if quantization in ("gguf_tq1", "gguf_ptq1_25") else None
+    return (resolve_role_engine(config, "deepy"), config.get("enhancer_enabled", 0), quantization,
+            normalize_deepy_context_tokens(config.get(DEEPY_CONTEXT_TOKENS_KEY)), config.get(DEEPY_KV_CACHE_QUANTIZATION_KEY, DEEPY_KV_CACHE_QUANTIZATION_DEFAULT),
+            split_speculative_decoding(config.get(PROMPT_ENHANCER_SPECULATIVE_DECODING_KEY, PROMPT_ENHANCER_SPECULATIVE_DECODING_DEFAULT)), edit,
+            deepy_reserved_ram(config))  # permanent pins are planned at model load, even for the same checkpoint
+
+
 def get_deepy_runtime_config() -> dict[str, Any]:
+    return engine_config(_configured_runtime())
+
+
+def _configured_runtime() -> dict[str, Any]:
     global _DEEPY_RUNTIME_CONFIG
     if isinstance(_DEEPY_RUNTIME_CONFIG, dict) and len(_DEEPY_RUNTIME_CONFIG) > 0:
         return _DEEPY_RUNTIME_CONFIG

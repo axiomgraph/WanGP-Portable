@@ -10,9 +10,9 @@ import subprocess
 import time
 from pathlib import Path
 
-from shared import extra_settings, resolutions
+from shared import extra_settings, media_process, resolutions
 from shared.api import apply_media_flag_defaults, apply_video_length_duration
-from shared.utils.frame_scheduler import fit_video_length, has_slash_commands, normalize_frame_count
+from shared.utils.frame_scheduler import fit_video_length, frames_from_seconds, has_slash_commands, normalize_frame_count
 from shared.utils.virtual_media import strip_virtual_media_suffix
 from shared.utils.svg_files import open_image
 
@@ -28,6 +28,10 @@ def effective_settings(session, supplied):
     if session.get_model_def(model_type) is None:  # a model type merged into others (3D stage models + post-processors)
         model_type = session._ensure_runtime().module.convert_retired_model_type(supplied)
     model_def = session.get_model_def(model_type)
+    from shared.deepy.model_downloads import for_session
+    access = for_session(session)
+    if access is not None:
+        access.require(model_type)
     normalized = copy.deepcopy(supplied)
     apply_media_flag_defaults(normalized, model_def)
     apply_video_length_duration(normalized, model_def)
@@ -68,7 +72,7 @@ def input_metadata(session, settings, explicit):
                 record.update(zip(("width", "height"), upright_size(image)))
         elif record["media_type"] in {"audio", "video"}:
             if probe:
-                process = subprocess.run([str(probe), "-v", "error", "-show_entries", "stream=codec_type,width,height,sample_rate,channels,avg_frame_rate:format=duration", "-of", "json", str(path)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+                process = media_process.run([str(probe), "-v", "error", "-show_entries", "stream=codec_type,width,height,sample_rate,channels,avg_frame_rate:format=duration", "-of", "json", str(path)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
                 if process.returncode:
                     record["metadata_unavailable"] = process.stderr[-500:]
                 else:
@@ -88,7 +92,16 @@ def input_metadata(session, settings, explicit):
     return result
 
 
-def window_report(model_def, effective, fps, diagnostics, index, frames_maximum=None, names=None):
+def _planning_fps(effective, default):
+    # Source-dependent selectors such as "auto" are not numerical frame rates.
+    try:
+        fps = float(effective.get("force_fps") or 0)
+    except (TypeError, ValueError):
+        return default
+    return fps if math.isfinite(fps) and fps > 0 else default
+
+
+def window_report(model_def, effective, fps, diagnostics, index, frames_maximum=None, names=None, *, validate_only=False):
     """Sliding windows of one video generation as WanGP plans them: frames, the pictures each window receives (named by the caller's
     references, names: resolved path -> reference) and, when there are several windows, the head of each one's prompt."""
     from shared.prompt_enhancer.images import window_contexts, window_plan
@@ -98,12 +111,30 @@ def window_report(model_def, effective, fps, diagnostics, index, frames_maximum=
     prompts = prompt_parser.split_prompt_units(effective["prompt"], mode)
     if "W" not in mode:
         prompts = prompts[:1]  # other modes start a new generation per prompt, each with this plan
+    if validate_only and len(prompts) <= 1 and not has_slash_commands(prompts):
+        return
+
     def media(key, flag, flags_key):
         value = effective.get(key) if flag in effective.get(flags_key, "") else None
         return [item for item in (value if isinstance(value, list) else [value]) if item]
 
     start, ends, refs = (media("image_start", "S", "image_prompt_type") or [None])[0], media("image_end", "E", "image_prompt_type"), media("image_refs", "I", "video_prompt_type")
+    boundary_error = prompt_parser.validate_sliding_window_prompt_boundaries(prompts, mode, ends)
+    if boundary_error:
+        raise ValueError(f"{boundary_error} Nothing was submitted.")
     windows, expanded, window_size, default_overlap, discard = window_plan(prompts, effective, model_def, fps=fps, source_frames=0, has_start=start is not None)
+    if "W" in mode and len(prompts) > len(windows):
+        separator = "Blank lines" if mode == "PW" else "Line breaks"
+        correction = ("Use single newlines within each window and a blank line only between complete windows." if mode == "PW" else
+                      "In W mode each nonempty line starts a window. Use PW for multiline windows.")
+        raise ValueError(f"{separator} created {len(prompts)} prompts but the video uses only {len(windows)}. "
+                         f"The first unused prompt is number {len(windows) + 1}. {correction} "
+                         "For one prompt use multi_prompts_gen_type='FG'. For more windows, specify their durations or increase video_length. Nothing was submitted.")
+    if validate_only:
+        return
+    warning = ""
+    if "W" in mode and len(prompts) < len(windows):
+        warning = f"The prompt has {len(prompts)} window prompts for {len(windows)} planned windows. Extra windows reuse the last prompt."
     video_prompt_type = effective.get("video_prompt_type", "")
     contexts = window_contexts(windows, start, ends, refs, fps=fps, window_size=window_size, positions=effective.get("frames_positions", "") if "F" in video_prompt_type else "", reset_alignment="T" in video_prompt_type,
                                extract_from_window_start=model_def.get("extract_guide_from_window_start", False), discard_frames=discard, reuse_frames=default_overlap, main_reference="K" in video_prompt_type, picture_labels=model_def.get("prompt_enhancer_picture_labels", False))
@@ -111,9 +142,6 @@ def window_report(model_def, effective, fps, diagnostics, index, frames_maximum=
              **({"new_shot": True} if window.get("new_shot") else {}), "pictures": [f"{label} ({(names or {}).get(str(image), Path(str(image)).name)})" for image, label in zip(context.images, context.labels)],
              **({"prompt": prompt[:100]} if len(windows) > 1 else {})}  # one window's prompt is the caller's own
             for number, (window, context, prompt) in enumerate(zip(windows, contexts, expanded), 1)]
-    warning = prompt_parser.validate_sliding_window_prompt_boundaries(prompts, mode, ends)
-    if "W" in mode and len(prompts) != len(windows):
-        warning += f" The prompt has {len(prompts)} window prompts for {len(windows)} planned windows: " + ("extra windows reuse the last prompt." if len(prompts) < len(windows) else "the extra prompts are not used; lengthen video_length or set window durations.")
     unused = len(ends) - sum(label.endswith("end image") for context in contexts for label in context.labels)
     if unused > 0:
         warning += f" {unused} of the {len(ends)} end images are assigned to no window."
@@ -154,6 +182,11 @@ def check_speech_length(model_def, effective, resolve_media):
 def validate_declared_settings(session, supplied, resolve_media=None):
     """Settings checks before submission; resolve_media(value, key) -> path enables the checks that read media inputs."""
     model_def, effective = effective_settings(session, supplied)
+    # Direct generation can skip wangp_validate. The window count of a continuation depends on retained source frames.
+    if (model_def.get("sliding_window") and not model_def.get("audio_only") and not effective.get("image_mode") and effective.get("video_length")
+            and effective.get("multi_prompts_gen_type") in ("PW", "W") and not any(flag in (effective.get("image_prompt_type") or "") for flag in "VL")):
+        fps = _planning_fps(effective, model_def.get("fps", 16))
+        window_report(model_def, effective, fps, None, 0, validate_only=True)
     if resolve_media is not None:
         check_speech_length(model_def, effective, resolve_media)
     resolution = effective.get("resolution")
@@ -227,7 +260,7 @@ def preflight(session, prepare_generation, prepare_postprocess, settings=None, m
                 names = {str(item): given for _, item, given in given_media(supplied, explicit)}
                 given_roles = {role for role, _, _ in given_media(supplied, explicit) if explicit.get(role) is not None}  # their only change is the reference resolved to a file
                 task["active_modes"] = {key: effective.get(key, "") for key in ("image_prompt_type", "video_prompt_type", "audio_prompt_type")}
-                task["declared_limits"] = {key: schema[key] for key in ("frames_minimum", "frames_maximum", "frames_steps", "sliding_window") if schema.get(key) is not None}
+                task["declared_limits"] = {key: schema[key] for key in ("frames_minimum", "frames_maximum", "frames_steps", "max_duration_seconds", "sliding_window") if schema.get(key) is not None}
                 resolution = effective.get("resolution")
                 if resolution and not (model_def.get("audio_only") or model_def.get("mesh_outputs")):
                     task["requested_dimensions"] = dict(zip(("width", "height"), map(int, resolution.split("x"))))
@@ -254,9 +287,13 @@ def preflight(session, prepare_generation, prepare_postprocess, settings=None, m
                     else:
                         task["checks_unavailable"].append("Initial dimensions depend on reference/control inputs and are resolved during generation.")
                     task["sizing"]["scope"] = "Initial canvas/input sizing, before model-specific processing or optional upscaling; later windows may use other inputs."
-                fps = float(effective.get("force_fps") or 0) or schema.get("fps")
+                fps = _planning_fps(effective, schema.get("fps"))
+                if fps and "max_duration_seconds" in schema:
+                    task["declared_limits"]["frames_maximum"] = frames_from_seconds(schema["max_duration_seconds"], fps, model_def)
                 if effective.get("video_length") and fps and not (model_def.get("audio_only") or model_def.get("image_outputs") or model_def.get("mesh_outputs")):
                     task["requested_video"] = {"frames": int(effective["video_length"]), "fps": float(fps), "duration_seconds": round(int(effective["video_length"]) / float(fps), 3)}
+                    if "max_duration_seconds" in schema and task["requested_video"]["frames"] > task["declared_limits"]["frames_maximum"]:
+                        report["diagnostics"].append({"severity": "warning", "task": index, "message": f"Requested video exceeds the model's {schema['max_duration_seconds']:g}-second maximum ({task['declared_limits']['frames_maximum']} frames at {fps:g} fps)."})
                     if model_def.get("sliding_window") and effective.get("image_mode", 0) == 0:
                         if any(flag in effective.get("image_prompt_type", "") for flag in "VL"):
                             task["checks_unavailable"].append("The window plan of a continued video depends on its retained source frames and is resolved during generation.")
@@ -325,5 +362,5 @@ def preflight(session, prepare_generation, prepare_postprocess, settings=None, m
     report["queue"] = session.list_queue()
     if detail == "summary":
         report["queue"] = {key: value for key, value in report["queue"].items() if key.endswith("_count")}
-    report["runtime_config"] = {key: config[key] for key in ("transformer_quantization", "text_encoder_quantization", "mixed_precision", "vae_precision", "profile", "attention_mode") if key in config}
+    report["runtime_config"] = {key: config[key] for key in ("transformer_quantization", "q4_preference", "text_encoder_quantization", "mixed_precision", "vae_precision", "profile", "attention_mode") if key in config}
     return report

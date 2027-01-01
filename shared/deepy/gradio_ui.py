@@ -93,6 +93,7 @@ class DeepyChatUI:
     use_template_properties: Any
     model_speed: Any
     model_size: Any
+    model_downloads: Any
     override_height: Any
     override_width: Any
     override_num_frames: Any
@@ -342,8 +343,14 @@ def build_deepy_chat_ui(*, deepy_visible: bool) -> DeepyChatUI:
                                             property_controls[field["key"]] = gr.Slider(field["minimum"], field["maximum"], value=tool_ui_state[field["key"]], step=field["step"], label=field["label"], interactive=not tool_ui_state["use_template_properties"], show_reset_button=False, elem_classes=["chat__generation-property"])
                                 override_width, override_height, override_num_frames, override_audio_duration, override_seed = (property_controls[field["key"]] for field in deepy_ui_settings.GENERATION_PROPERTY_FIELDS)
                             with gr.Tab("Templates Settings used by Tools"):
-                                with gr.Row(visible=deepy_type == "prime"):
-                                    model_speed, model_size = [gr.Dropdown(choices=field["choices"], value=tool_ui_state[field["key"]], label=field["label"], info=f"{field['label']} helps Deepy choose between models.") for field in deepy_ui_settings.MODEL_SELECTION_FIELDS]
+                                with gr.Row():
+                                    model_speed, model_size, model_downloads = [
+                                        gr.Dropdown(choices=field["choices"], value=tool_ui_state[field["key"]], label=field["label"],
+                                                    visible=deepy_type == "prime" or field["key"] == "model_downloads", interactive=True,
+                                                    info=field.get("info") or f"{field['label']} helps Deepy choose between models.")
+                                        for field in deepy_ui_settings.MODEL_SELECTION_FIELDS
+                                    ]
+                                gr.HTML('<div class="wangp-offline-warning" role="status">WanGP is offline. Model downloads are blocked until you go online.</div>')
                                 with gr.Column(elem_classes=["chat__template-tool-grid"]):
                                     gr.Markdown("Please Match here Prerecorded Models Settings to each Generation Tool used by Deepy.")
                                     for tool_pair in _TEMPLATE_TOOL_LAYOUT:
@@ -371,6 +378,8 @@ def build_deepy_chat_ui(*, deepy_visible: bool) -> DeepyChatUI:
                                     session_workspace_picker = gr.HTML('<div id="deepy-session-workspaces"></div>', visible=normalize_deepy_session_mode(session_ui_state["multi_session"]) == DEEPY_MULTI_SESSION_SELECTABLE)
                                     with gr.Row(elem_classes=["chat__session-selector"]):
                                         session_dropdown = gr.Dropdown(choices=session_choices, value=session_value, label="Saved Sessions", interactive=multi_session_enabled, elem_id="deepy_session_dropdown")
+                                        if deepy_type == 'prime':
+                                            gr.HTML('<button type="button" class="deepy-browse-sessions" data-deepy-browse>Browse Sessions</button>')
                                     with gr.Row(equal_height=True, elem_classes=["chat__session-action-buttons"]):
                                         session_resume_btn = gr.Button("↩️", scale=1, size="sm", min_width=1, interactive=multi_session_enabled, elem_id=assistant_chat.SESSION_RESUME_BUTTON_ID, elem_classes=["chat__template-tool-icon-btn"])
                                         session_rename_btn = gr.Button("✏️", scale=1, size="sm", min_width=1, interactive=multi_session_enabled, elem_id=assistant_chat.SESSION_RENAME_BUTTON_ID, elem_classes=["chat__template-tool-icon-btn"])
@@ -449,6 +458,7 @@ def build_deepy_chat_ui(*, deepy_visible: bool) -> DeepyChatUI:
         use_template_properties=use_template_properties,
         model_speed=model_speed,
         model_size=model_size,
+        model_downloads=model_downloads,
         override_height=override_height,
         override_width=override_width,
         override_num_frames=override_num_frames,
@@ -516,6 +526,9 @@ def bind_deepy_chat_ui(
 
     def _session_catalog(active_id="", active_session=None):
         sessions = handlers.list_saved_sessions()
+        if active_session is not None and active_session.plugin_agent_id:
+            # Show the live conversation without making the plugin's private folder a saved-session choice.
+            return sessions, gr.update(choices=[(active_session.storage_title, "")], value="")
         live_id = str(getattr(active_session, "storage_session_id", "") or "")
         if live_id and all(str(item.get("id", "") or "") != live_id for item in sessions):
             sessions.insert(0, session_store.session_metadata(active_session))
@@ -566,7 +579,7 @@ def bind_deepy_chat_ui(
             gr.update(value=reset_label),
             gr.update(visible=requested),
             gr.update(visible=not requested),
-            *(gr.update(interactive=enabled) for _component in range(7)),
+            *(gr.update(interactive=enabled and not (hybrid and hybrid._session.plugin_agent_id)) for _component in range(7)),
             gr.update(value=settings["gallery_media_mode"], interactive=enabled),
             gr.update(value=session_store.RESET_MODE_RESET, interactive=False),
             gr.update(visible=normalize_deepy_session_mode(settings["multi_session"]) == DEEPY_MULTI_SESSION_SELECTABLE),
@@ -755,6 +768,7 @@ def bind_deepy_chat_ui(
         use_template_properties,
         model_speed,
         model_size,
+        model_downloads,
         override_height,
         override_width,
         override_num_frames,
@@ -774,6 +788,7 @@ def bind_deepy_chat_ui(
             use_template_properties,
             model_speed,
             model_size,
+            model_downloads,
             override_height,
             override_width,
             override_num_frames,
@@ -794,6 +809,7 @@ def bind_deepy_chat_ui(
         use_template_properties,
         model_speed,
         model_size,
+        model_downloads,
         override_height,
         override_width,
         override_num_frames,
@@ -813,6 +829,7 @@ def bind_deepy_chat_ui(
             use_template_properties,
             model_speed,
             model_size,
+            model_downloads,
             override_height,
             override_width,
             override_num_frames,
@@ -833,6 +850,7 @@ def bind_deepy_chat_ui(
         use_template_properties,
         model_speed,
         model_size,
+        model_downloads,
         override_height,
         override_width,
         override_num_frames,
@@ -852,6 +870,7 @@ def bind_deepy_chat_ui(
             use_template_properties,
             model_speed,
             model_size,
+            model_downloads,
             override_height,
             override_width,
             override_num_frames,
@@ -868,6 +887,7 @@ def bind_deepy_chat_ui(
         use_template_properties,
         model_speed,
         model_size,
+        model_downloads,
         override_height,
         override_width,
         override_num_frames,
@@ -883,6 +903,7 @@ def bind_deepy_chat_ui(
             use_template_properties=use_template_properties,
             model_speed=model_speed,
             model_size=model_size,
+            model_downloads=model_downloads,
             width=override_width,
             height=override_height,
             num_frames=override_num_frames,
@@ -899,6 +920,7 @@ def bind_deepy_chat_ui(
         use_template_properties,
         model_speed,
         model_size,
+        model_downloads,
         override_height,
         override_width,
         override_num_frames,
@@ -913,6 +935,7 @@ def bind_deepy_chat_ui(
             use_template_properties,
             model_speed,
             model_size,
+            model_downloads,
             override_height,
             override_width,
             override_num_frames,
@@ -930,6 +953,7 @@ def bind_deepy_chat_ui(
         use_template_properties,
         model_speed,
         model_size,
+        model_downloads,
         override_height,
         override_width,
         override_num_frames,
@@ -947,6 +971,7 @@ def bind_deepy_chat_ui(
             use_template_properties,
             model_speed,
             model_size,
+            model_downloads,
             override_height,
             override_width,
             override_num_frames,
@@ -1195,6 +1220,7 @@ def bind_deepy_chat_ui(
             ui.use_template_properties,
             ui.model_speed,
             ui.model_size,
+            ui.model_downloads,
             ui.override_height,
             ui.override_width,
             ui.override_num_frames,
@@ -1221,6 +1247,7 @@ def bind_deepy_chat_ui(
             ui.use_template_properties,
             ui.model_speed,
             ui.model_size,
+            ui.model_downloads,
             ui.override_height,
             ui.override_width,
             ui.override_num_frames,
@@ -1245,6 +1272,7 @@ def bind_deepy_chat_ui(
             ui.use_template_properties,
             ui.model_speed,
             ui.model_size,
+            ui.model_downloads,
             ui.override_height,
             ui.override_width,
             ui.override_num_frames,
@@ -1269,6 +1297,7 @@ def bind_deepy_chat_ui(
             ui.use_template_properties,
             ui.model_speed,
             ui.model_size,
+            ui.model_downloads,
             ui.override_height,
             ui.override_width,
             ui.override_num_frames,

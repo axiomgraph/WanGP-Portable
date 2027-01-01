@@ -18,24 +18,30 @@
 A DWD model does not decode its last latent: the last step's forward also hands the video rows after the last block to a pixel head,
 which predicts the frames from them. The head is an AdaLN (a weightless LayerNorm modulated from the step's time) followed by the
 last 8 layers of Sol-H3-VAE's decoder, retrained: every transformer token (2 x 2 latents) is expanded into 2 x 2 Sol tokens, and
-the first latent of each native 5-latent block has its own one-frame output projection."""
+the first latent of each native 5-latent block has its own one-frame output projection. DWD UltraFrame (Relic Studios), a student of H3 Ref2VA
+Pruned, has the same head and runs its last step alone in a second, higher-resolution phase."""
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from mmgp import transfer
+from mmgp import cuda_graphs, transfer
 
-from .components.sol_decoder import BLOCK, CHUNK_ROWS, EMIT_BYTES, EMIT_TOKEN_BYTES, MiniMaxH3SolDecoder3d, _State
+from .components.sol_decoder import BLOCK, CHUNK_ROWS, EMIT_BYTES, EMIT_TOKEN_BYTES, MiniMaxH3SolDecoder3d, _LayerPlan, _State
+from .interrupt import GenerationInterrupted
 
 PI_RELEASE = "1.5"  # the release the model definitions load by default
 # each release's trained schedules: the first time before the flow shift (per step count), and the last step as a fraction of the others
-PI_SCHEDULES = {"1.0": ({2: 0.93, 4: 0.96}, 0.6), "1.5": ({2: 1.0, 4: 1.0}, 0.5)}
+# (per step count where it differs). "ultraframe": Relic Studios' DWD UltraFrame, a student of H3 Ref2VA Pruned (3 steps = 2+1, 4 = 3+1)
+PI_SCHEDULES = {"1.0": ({2: 0.93, 4: 0.96}, 0.6), "1.5": ({2: 1.0, 4: 1.0}, 0.5), "ultraframe": ({3: 0.96, 4: 0.96}, {3: 0.45, 4: 0.70})}
+# students whose last step runs alone in a second, higher-resolution phase (after the latent upscaler) and feeds the head: the divisor of the
+# first phase's size and the audio flow shift they were trained with; that step denoises the audio again
+DWD_TWO_PHASE = {"ultraframe": {"phase_1_scale": 1.875, "audio_shift": 6.0}}
 
 
 def pi_h3_sigmas(steps, release=PI_RELEASE, shift=12.0):
     """The video sigmas of a pi-H3 student trained for this number of steps: equal steps in unshifted time, a shorter last one."""
     first_times, last_scale = PI_SCHEDULES[release]
-    first = first_times[int(steps)]
+    first, last_scale = first_times[int(steps)], last_scale[int(steps)] if isinstance(last_scale, dict) else last_scale
     raw = torch.linspace(first, first * last_scale / (int(steps) - 1 + last_scale), int(steps), dtype=torch.float64)
     return (float(shift) * raw / (1.0 + (float(shift) - 1.0) * raw)).tolist()
 
@@ -53,6 +59,7 @@ class MiniMaxH3DWDRefiner(MiniMaxH3SolDecoder3d):
         super().__init__(num_layers=num_layers)
         del self.x_embedder
         self.expansion = expansion
+        self._interrupt = False
         self.feature_expand = nn.Linear(in_channels, self.dim * expansion * expansion)
         self.first_frame_proj_out = nn.Linear(self.dim, self.out_channels * self.patch_size * self.patch_size)  # stored and run in FP32, as proj_out
 
@@ -78,7 +85,9 @@ class MiniMaxH3DWDRefiner(MiniMaxH3SolDecoder3d):
         """features_list: [(t * h * w, in_channels) rows in (t, h, w) order], handed off. emit: as the Sol decoder's."""
         features = features_list.pop()
         (t, h, w), e = grid, self.expansion
-        state = _State(self, features.new_empty(1).expand(1, 1, t, h * e, w * e), emit)
+        with cuda_graphs.scope():
+            graph = self.progress is None and cuda_graphs.is_enabled(self)
+            state = _State(self, features.new_empty(1).expand(1, 1, t, h * e, w * e), emit, graph=graph)
         tokens, dtype = h * w, self.feature_expand.weight.dtype
         for frame in range(t):  # a token's e x e Sol tokens, into the frame's rows of Sol tokens
             expanded = self.feature_expand(features[frame * tokens:(frame + 1) * tokens].to(dtype)).view(h, w, e, e, self.dim)
@@ -86,8 +95,29 @@ class MiniMaxH3DWDRefiner(MiniMaxH3SolDecoder3d):
             del expanded
         del features
         state.x[state.N:] = torch.cat([self.register_tokens[0].to(state.dtype), state.x.new_zeros(1, self.dim)]).repeat(state.nb, 1)
-        for layer, block in enumerate(self.transformer_blocks):
-            block(state, layer)
+        if not graph:
+            for layer, block in enumerate(self.transformer_blocks):
+                block(state, layer)
+            return
+
+        # Only the residual crosses layers. The shifted windows and the last
+        # layer (no global output) each need their own recording.
+        plans = {}
+        with cuda_graphs.scope():
+            for layer, block in enumerate(self.transformer_blocks):
+                if self._interrupt:
+                    raise GenerationInterrupted
+                parity, last = layer % 2, layer == len(self.transformer_blocks) - 1
+                key = parity, last
+                if key not in plans:
+                    plans[key] = _LayerPlan.prepare(state, state.parities[parity], last)
+                state.x = block(state.x, plans[key])
+        # The writer advances a host cursor and transfers each band to RAM.
+        # Run it once per clip, never during graph warmup or recording.
+        for _, lo, hi, _ in state.parities[layer % 2].steps:
+            if self._interrupt:
+                raise GenerationInterrupted
+            self._emit(state.x[lo * state.HW:hi * state.HW], lo, hi, state)
 
 
 class MiniMaxH3DWDHead(nn.Module):
